@@ -13,7 +13,6 @@ from typing import (
     Iterator,
     List,
     Literal,
-    NoReturn,
     Optional,
     TypeVar,
     Union,
@@ -54,10 +53,6 @@ def _is_json_value(value: object) -> bool:
     if type(value) is dict:
         return all(type(key) is str and _is_json_value(item) for key, item in value.items())
     return False
-
-
-def _reject_json_constant(_value: str) -> NoReturn:
-    raise ValueError("Invalid JSON constant")
 
 
 class BaseAgent(Generic[ClientT, ToolT]):
@@ -121,11 +116,10 @@ class BaseAgent(Generic[ClientT, ToolT]):
         name = tool_call.function.name
 
         try:
-            args = json.loads(tool_call.function.arguments, parse_constant=_reject_json_constant)
-        except (json.JSONDecodeError, ValueError, TypeError):
+            args = json.loads(tool_call.function.arguments)
+            return name, args if isinstance(args, dict) and _is_json_value(args) else None
+        except (json.JSONDecodeError, ValueError, TypeError, RecursionError):
             return name, None
-
-        return name, args if isinstance(args, dict) else None
 
 
 class Agent(BaseAgent[OpenAI, ToolProtocol]):

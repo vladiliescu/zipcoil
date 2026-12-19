@@ -255,7 +255,22 @@ async def test_tool_failures_emit_safe_error_events(failure: str, expected_conte
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("arguments", ['{"a": 2, "b": 3', 'not-json'], ids=["incomplete-json", "invalid-json"])
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        pytest.param('{"a": 2, "b": 3', id="incomplete-json"),
+        pytest.param("not-json", id="invalid-json"),
+        pytest.param('{"a": NaN, "b": 3}', id="nan"),
+        pytest.param('{"a": Infinity, "b": 3}', id="infinity"),
+        pytest.param('{"a": -Infinity, "b": 3}', id="negative-infinity"),
+        pytest.param('{"a": 1e999, "b": 3}', id="positive-overflow"),
+        pytest.param('{"a": -1e999, "b": 3}', id="negative-overflow"),
+        pytest.param('{"a": {"values": [1e999]}, "b": 3}', id="nested-overflow"),
+        pytest.param("[]", id="non-object"),
+        pytest.param('{"a":' + "[" * 400 + "0" + "]" * 400 + ',"b":3}', id="deep-validation"),
+        pytest.param('{"a":' + "[" * 2000 + "0" + "]" * 2000 + ',"b":3}', id="deep-json"),
+    ],
+)
 async def test_argument_error_does_not_skip_later_tool_or_observer(arguments: str, stream: bool) -> None:
     events: list[ToolResultEvent] = []
     requests: list[dict[str, Any]] = []
@@ -299,7 +314,22 @@ async def test_argument_error_does_not_skip_later_tool_or_observer(arguments: st
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("arguments", ['{"a": 2, "b": 3', 'not-json'], ids=["incomplete-json", "invalid-json"])
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        pytest.param('{"a": 2, "b": 3', id="incomplete-json"),
+        pytest.param("not-json", id="invalid-json"),
+        pytest.param('{"a": NaN, "b": 3}', id="nan"),
+        pytest.param('{"a": Infinity, "b": 3}', id="infinity"),
+        pytest.param('{"a": -Infinity, "b": 3}', id="negative-infinity"),
+        pytest.param('{"a": 1e999, "b": 3}', id="positive-overflow"),
+        pytest.param('{"a": -1e999, "b": 3}', id="negative-overflow"),
+        pytest.param('{"a": {"values": [1e999]}, "b": 3}', id="nested-overflow"),
+        pytest.param("[]", id="non-object"),
+        pytest.param('{"a":' + "[" * 400 + "0" + "]" * 400 + ',"b":3}', id="deep-validation"),
+        pytest.param('{"a":' + "[" * 2000 + "0" + "]" * 2000 + ',"b":3}', id="deep-json"),
+    ],
+)
 def test_sync_argument_error_does_not_skip_later_tool(arguments: str, stream: bool) -> None:
     requests: list[dict[str, Any]] = []
     executions: list[tuple[int, int]] = []
@@ -333,6 +363,38 @@ def test_sync_argument_error_does_not_skip_later_tool(arguments: str, stream: bo
     assert len(requests) == 2
     assert all(body["tools"] == [add.tool_schema] for body in requests)
     assert requests[0]["tools"][0]["function"]["strict"] is True
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_tool_arguments_preserve_nested_json_values(stream: bool) -> None:
+    requests: list[dict[str, Any]] = []
+    executions: list[dict[str, Any]] = []
+    payload = {"values": [1e308, -1.5, 2, "text", True, False, None], "nested": {"empty": []}}
+
+    @tool(strict=False)
+    def record_payload(payload: dict[str, Any]) -> str:
+        executions.append(payload)
+        return "Received JSON."
+
+    def before_reply(body: dict[str, Any]) -> None:
+        assert [message for message in body["messages"] if message["role"] == "tool"] == [
+            {"role": "tool", "tool_call_id": "call_1", "content": "Received JSON."},
+        ]
+
+    calls = [_tool_call("call_1", "record_payload", json.dumps({"payload": payload}))]
+    transport = _transport(calls, requests, before_reply)
+    with OpenAI(api_key="test-key", http_client=httpx.Client(transport=transport)) as client:
+        agent = Agent(model="gpt-4o", client=client, tools=[record_payload])
+        result = agent.run([{"role": "user", "content": "Record a JSON payload."}], stream=stream)
+        if stream:
+            assert not isinstance(result, ChatCompletion)
+            list(result)
+        else:
+            assert isinstance(result, ChatCompletion)
+            assert result.choices[0].message.content == "Done"
+
+    assert executions == [payload]
+    assert len(requests) == 2
 
 
 @pytest.mark.asyncio
