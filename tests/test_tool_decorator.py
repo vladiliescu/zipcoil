@@ -1,10 +1,10 @@
 from enum import Enum
-from typing import Any, Dict, List, Optional, assert_type, cast
+from typing import Any, Dict, List, Literal, Optional, assert_type, cast
 
 import pytest
 from dotenv import load_dotenv
 
-from zipcoil import tool
+from zipcoil import ToolResult, tool
 from zipcoil.types import AsyncToolProtocol, ToolProtocol
 
 load_dotenv()
@@ -12,6 +12,24 @@ load_dotenv()
 
 class TestToolDecorator:
     """Test the @tool decorator functionality."""
+
+    def test_image_tool_schema(self) -> None:
+        @tool
+        async def create_image(
+            prompt: str,
+            model: Literal["art-v1", "art-v2"],
+            width: int | None = None,
+            height: int | None = None,
+        ) -> ToolResult:
+            return ToolResult(content="Created image.")
+
+        parameters = cast(dict[str, Any], create_image.tool_schema["function"]["parameters"])
+        properties = parameters["properties"]
+        assert parameters["required"] == ["prompt", "model", "width", "height"]
+        assert properties["model"]["type"] == "string"
+        assert properties["model"]["enum"] == ["art-v1", "art-v2"]
+        assert properties["width"]["anyOf"] == [{"type": "integer"}, {"type": "null"}]
+        assert properties["height"]["anyOf"] == [{"type": "integer"}, {"type": "null"}]
 
     @pytest.mark.parametrize("strict", [True, False])
     def test_configured_sync_tool(self, strict: bool) -> None:

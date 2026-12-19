@@ -1,0 +1,277 @@
+import asyncio
+import json
+import logging
+from collections.abc import AsyncIterator, Callable
+from typing import Any, cast
+
+import httpx
+import pytest
+from openai import AsyncOpenAI, OpenAI
+from openai.types.chat import ChatCompletion, ChatCompletionChunk
+
+from zipcoil import Agent, AsyncAgent, ToolResult, ToolResultEvent, tool
+
+
+def _tool_call(call_id: str, name: str, arguments: str = "{}") -> dict[str, Any]:
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+
+
+def _response(calls: list[dict[str, Any]], stream: bool, tool_turn: bool) -> httpx.Response:
+    reason = "tool_calls" if tool_turn else "stop"
+    if stream:
+        delta: dict[str, Any] = {"role": "assistant"}
+        if tool_turn:
+            delta["tool_calls"] = [{"index": index, **call} for index, call in enumerate(calls)]
+        else:
+            delta["content"] = "Done"
+        payload = {
+            "id": "completion_1",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "gpt-4o",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
+        }
+        content = f"data: {json.dumps(payload)}\n\ndata: [DONE]\n\n"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=content)
+
+    message: dict[str, Any] = {"role": "assistant", "content": None if tool_turn else "Done"}
+    if tool_turn:
+        message["tool_calls"] = calls
+    payload = {
+        "id": "completion_1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "gpt-4o",
+        "choices": [{"index": 0, "message": message, "finish_reason": reason}],
+    }
+    return httpx.Response(200, json=payload)
+
+
+def _transport(
+    calls: list[dict[str, Any]],
+    requests: list[dict[str, Any]],
+    before_reply: Callable[[dict[str, Any]], None] | None = None,
+) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        requests.append(body)
+        tool_turn = len(requests) == 1
+        if not tool_turn and before_reply is not None:
+            before_reply(body)
+        return _response(calls, body.get("stream", False), tool_turn)
+
+    return httpx.MockTransport(respond)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("observe", [False, True])
+async def test_async_tool_results_keep_metadata_out_of_model_messages(stream: bool, observe: bool) -> None:
+    events: list[ToolResultEvent] = []
+    requests: list[dict[str, Any]] = []
+    image_url = "/images/generated-1"
+
+    @tool
+    def add(a: int, b: int) -> int:
+        return a + b
+
+    @tool
+    def legacy_payload() -> dict[str, str]:
+        return {"content": "legacy", "data": "legacy-data"}
+
+    @tool
+    async def create_image() -> ToolResult:
+        return ToolResult("Created image.", {"image_url": image_url, "details": {"count": 1}})
+
+    async def observe_result(event: ToolResultEvent) -> None:
+        events.append(event)
+
+    def before_reply(body: dict[str, Any]) -> None:
+        assert len(events) == (3 if observe else 0)
+        tool_messages = [message for message in body["messages"] if message["role"] == "tool"]
+        assert tool_messages == [
+            {"role": "tool", "tool_call_id": "call_add", "content": "5"},
+            {"role": "tool", "tool_call_id": "call_legacy", "content": "{'content': 'legacy', 'data': 'legacy-data'}"},
+            {"role": "tool", "tool_call_id": "call_image", "content": "Created image."},
+        ]
+        assert image_url not in json.dumps(body)
+
+    calls = [
+        _tool_call("call_add", "add", '{"a": 2, "b": 3}'),
+        _tool_call("call_legacy", "legacy_payload"),
+        _tool_call("call_image", "create_image"),
+    ]
+    transport = _transport(calls, requests, before_reply)
+    async with AsyncOpenAI(api_key="test-key", http_client=httpx.AsyncClient(transport=transport)) as client:
+        agent = AsyncAgent(model="gpt-4o", client=client, tools=[add, legacy_payload, create_image])
+        if observe:
+            result = await agent.run([{"role": "user", "content": "Create a sample image."}], stream=stream, on_tool_result=observe_result)
+        else:
+            result = await agent.run([{"role": "user", "content": "Create a sample image."}], stream=stream)
+        if stream:
+            chunks = [chunk async for chunk in cast(AsyncIterator[ChatCompletionChunk], result)]
+            assert all(isinstance(chunk, ChatCompletionChunk) for chunk in chunks)
+            assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "Done"
+        else:
+            assert isinstance(result, ChatCompletion)
+            assert result.choices[0].message.content == "Done"
+
+    assert len(requests) == 2
+    if observe:
+        assert [(event.tool_call_id, event.tool_name, event.status, event.content, event.data) for event in events] == [
+            ("call_add", "add", "success", "5", None),
+            ("call_legacy", "legacy_payload", "success", "{'content': 'legacy', 'data': 'legacy-data'}", None),
+            ("call_image", "create_image", "success", "Created image.", {"image_url": image_url, "details": {"count": 1}}),
+        ]
+    assert image_url not in repr(ToolResult("Created image.", {"image_url": image_url}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "expected_content"),
+    [
+        ("exception", "Error: tool execution failed."),
+        ("nested_bytes", "Error: invalid tool result."),
+        ("non_finite", "Error: invalid tool result."),
+        ("invalid_key", "Error: invalid tool result."),
+        ("empty_content", "Error: invalid tool result."),
+        ("malformed_args", "Error: invalid tool arguments."),
+        ("nan_args", "Error: invalid tool arguments."),
+        ("infinite_args", "Error: invalid tool arguments."),
+        ("unknown_tool", "Error: unknown tool."),
+    ],
+)
+async def test_tool_failures_emit_safe_error_events(failure: str, expected_content: str, caplog: pytest.LogCaptureFixture) -> None:
+    events: list[ToolResultEvent] = []
+    requests: list[dict[str, Any]] = []
+    calls = [_tool_call("call_1", "missing_tool" if failure == "unknown_tool" else "create_image")]
+    if failure == "malformed_args":
+        calls[0]["function"]["arguments"] = '{"private": "synthetic-argument"'
+    if failure == "nan_args":
+        calls[0]["function"]["arguments"] = '{"value": NaN}'
+    if failure == "infinite_args":
+        calls[0]["function"]["arguments"] = '{"value": Infinity}'
+    invalid_results = {
+        "nested_bytes": ToolResult("Created image.", {"details": {"invalid": b"synthetic-data"}}),
+        "non_finite": ToolResult("Created image.", {"score": float("nan")}),
+        "invalid_key": ToolResult("Created image.", cast(Any, {1: "synthetic-data"})),
+        "empty_content": ToolResult("", {"image_url": "/images/generated-1"}),
+    }
+
+    @tool
+    async def create_image(value: float | None = None) -> ToolResult:
+        if failure == "exception":
+            raise ValueError("synthetic-exception")
+        return invalid_results.get(failure, ToolResult("Created image."))
+
+    async def observe_result(event: ToolResultEvent) -> None:
+        events.append(event)
+
+    def before_reply(body: dict[str, Any]) -> None:
+        assert len(events) == 1
+        tool_message = next(message for message in body["messages"] if message["role"] == "tool")
+        assert tool_message["content"] == expected_content == events[0].content
+
+    transport = _transport(calls, requests, before_reply)
+    with caplog.at_level(logging.INFO, logger="zipcoil.agent"):
+        async with AsyncOpenAI(api_key="test-key", http_client=httpx.AsyncClient(transport=transport)) as client:
+            agent = AsyncAgent(model="gpt-4o", client=client, tools=[create_image])
+            result = await agent.run([{"role": "user", "content": "Create a sample image."}], on_tool_result=observe_result)
+
+    assert isinstance(result, ChatCompletion)
+    assert len(requests) == 2
+    assert events == [ToolResultEvent("call_1", calls[0]["function"]["name"], "error", expected_content)]
+    for secret in ("synthetic-exception", "synthetic-argument", "synthetic-data", "/images/generated-1"):
+        assert secret not in events[0].content
+        assert secret not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_invalid_structured_result_is_rejected_without_observer() -> None:
+    requests: list[dict[str, Any]] = []
+
+    @tool
+    async def create_image() -> ToolResult:
+        return ToolResult("Created image.", {"nested": [b"synthetic-data"]})
+
+    def before_reply(body: dict[str, Any]) -> None:
+        tool_message = next(message for message in body["messages"] if message["role"] == "tool")
+        assert tool_message["content"] == "Error: invalid tool result."
+
+    transport = _transport([_tool_call("call_1", "create_image")], requests, before_reply)
+    async with AsyncOpenAI(api_key="test-key", http_client=httpx.AsyncClient(transport=transport)) as client:
+        agent = AsyncAgent(model="gpt-4o", client=client, tools=[create_image])
+        await agent.run([{"role": "user", "content": "Create a sample image."}])
+
+    assert len(requests) == 2
+
+
+def test_sync_agent_sends_only_structured_content() -> None:
+    requests: list[dict[str, Any]] = []
+
+    @tool
+    def create_image() -> ToolResult:
+        return ToolResult("Created image.", {"image_url": "/images/generated-1"})
+
+    def before_reply(body: dict[str, Any]) -> None:
+        tool_message = next(message for message in body["messages"] if message["role"] == "tool")
+        assert tool_message["content"] == "Created image."
+        assert "/images/generated-1" not in json.dumps(body)
+
+    transport = _transport([_tool_call("call_1", "create_image")], requests, before_reply)
+    with OpenAI(api_key="test-key", http_client=httpx.Client(transport=transport)) as client:
+        agent = Agent(model="gpt-4o", client=client, tools=[create_image])
+        result = agent.run([{"role": "user", "content": "Create a sample image."}])
+
+    assert isinstance(result, ChatCompletion)
+    assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_observer_failure_stops_without_reexecuting_tool(stream: bool) -> None:
+    requests: list[dict[str, Any]] = []
+    executions = 0
+
+    @tool
+    async def create_image() -> ToolResult:
+        nonlocal executions
+        executions += 1
+        return ToolResult("Created image.")
+
+    async def observe_result(event: ToolResultEvent) -> None:
+        raise RuntimeError("observer stopped")
+
+    transport = _transport([_tool_call("call_1", "create_image")], requests)
+    async with AsyncOpenAI(api_key="test-key", http_client=httpx.AsyncClient(transport=transport)) as client:
+        agent = AsyncAgent(model="gpt-4o", client=client, tools=[create_image])
+        with pytest.raises(RuntimeError, match="observer stopped"):
+            result = await agent.run([{"role": "user", "content": "Create a sample image."}], stream=stream, on_tool_result=observe_result)
+            if stream:
+                async for _ in cast(AsyncIterator[ChatCompletionChunk], result):
+                    pass
+
+    assert executions == 1
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancellation_does_not_emit_result() -> None:
+    events: list[ToolResultEvent] = []
+    requests: list[dict[str, Any]] = []
+
+    @tool
+    async def create_image() -> ToolResult:
+        raise asyncio.CancelledError
+
+    async def observe_result(event: ToolResultEvent) -> None:
+        events.append(event)
+
+    transport = _transport([_tool_call("call_1", "create_image")], requests)
+    async with AsyncOpenAI(api_key="test-key", http_client=httpx.AsyncClient(transport=transport)) as client:
+        agent = AsyncAgent(model="gpt-4o", client=client, tools=[create_image])
+        with pytest.raises(asyncio.CancelledError):
+            await agent.run([{"role": "user", "content": "Create a sample image."}], on_tool_result=observe_result)
+
+    assert events == []
+    assert len(requests) == 1

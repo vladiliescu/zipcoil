@@ -194,7 +194,7 @@ async def test_async_agent_tool_error_handling():
     calls = mock_client.chat.completions.create.call_args_list
     final_messages = calls[1][1]["messages"]
     tool_response = next(msg for msg in final_messages if msg.get("role") == "tool")
-    assert "Cannot divide by zero" in tool_response["content"]
+    assert tool_response["content"] == "Error: tool execution failed."
 
 
 def test_async_agent_duplicate_tool_names():

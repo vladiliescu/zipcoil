@@ -14,7 +14,7 @@ Zipcoil eliminates this boilerplate by providing:
 - A **simple `@tool` decorator** to help convert Python functions into OpenAI tools
 - **Automatic schema generation** from type hints and docstrings
 - **Built-in agent loop** that handles tool calling iterations
-- **Rich type-hint support**, including Optional, Union, Enum, and more
+- **Rich type-hint support**, including Optional, Union, Enum, string Literal, and more
 - **Error handling** for malformed tool calls and execution errors
 - **Minimal dependencies**, built on top of the official OpenAI library
 - Works with both `OpenAI` and `AzureOpenAI` clients, in both `sync` and `async` modes
@@ -93,6 +93,57 @@ asyncio.run(main())
 ```
 
 `AsyncAgent` accepts both sync and async tools and awaits async tools. Sync tools run inline, so blocking I/O in them will block the event loop.
+
+### Structured tool results
+
+Return `ToolResult` when an application needs metadata from a tool call. Zipcoil
+sends only `content` to the model. The optional `data` must be a JSON object;
+Zipcoil validates nested values and rejects non-finite numbers and Python objects
+such as bytes. Ordinary return values, including dictionaries, keep their existing
+model-facing string representation.
+
+```python
+import asyncio
+
+from openai import AsyncOpenAI
+from zipcoil import AsyncAgent, ToolResult, ToolResultEvent, tool
+
+
+@tool
+async def create_image(prompt: str) -> ToolResult:
+    # Supply the URL after your application creates and stores the image.
+    return ToolResult(content="Created image.", data={"image_url": "/images/generated-1"})
+
+
+events: list[ToolResultEvent] = []
+
+
+async def on_tool_result(event: ToolResultEvent) -> None:
+    events.append(event)
+
+
+async def main() -> None:
+    async with AsyncOpenAI() as client:
+        agent = AsyncAgent(model="gpt-4o", client=client, tools=[create_image])
+        await agent.run(
+            [{"role": "user", "content": "Create a sample image."}],
+            on_tool_result=on_tool_result,
+        )
+
+
+asyncio.run(main())
+```
+
+`AsyncAgent.run` awaits one event per tool call, in tool-call order. Each event
+contains `tool_call_id`, `tool_name`, `status` (`"success"` or `"error"`), the
+exact model-facing `content`, and `data` on structured success (`None` otherwise).
+The callback is per run and works with `stream=True` too: it is awaited before
+the next model response, while the stream still yields only `ChatCompletionChunk`
+objects. An observer exception stops the run and reaches the caller. `Agent`
+also sends only `ToolResult.content` to the model, without an observer.
+String `Literal` parameters become JSON Schema string enums. Nullable parameters
+such as `int | None` accept `null`; strict schemas still require those properties
+even when the Python function supplies defaults.
 
 ## Azure OpenAI
 
@@ -202,7 +253,7 @@ or list, or have an `Any` return annotation, regardless of its strict setting.
 
 ### Complex Type Support
 
-Zipcoil supports various Python types including enums, optionals, and unions:
+Zipcoil supports various Python types including enums, string literals, optionals, and unions:
 
 ```python
 from enum import Enum
@@ -253,7 +304,7 @@ def divide_numbers(a: float, b: float) -> float:
         raise ValueError("Cannot divide by zero")
     return a / b
 
-# The agent will catch the error and include it in the conversation
+# The agent sends a safe error message without the exception text.
 ```
 
 ### Custom Agent Configuration
@@ -360,6 +411,7 @@ Runs the agentic loop, calling all tools as needed and iterating until the under
 **Parameters:**
 - `max_iterations`: Maximum number of tool calling iterations (default: 10)
 - `stream`: When `True`, `run()` returns streamed `ChatCompletionChunk` objects (default: `False`)
+- `on_tool_result`: Optional per-run async observer for `AsyncAgent.run` tool results
 - All other parameters are passed through to OpenAI's chat completion API
 - Return type:
   - `stream=False`: OpenAI [ChatCompletion](https://platform.openai.com/docs/api-reference/chat/object)
@@ -369,7 +421,7 @@ Runs the agentic loop, calling all tools as needed and iterating until the under
 
 Zipcoil handles several types of errors gracefully:
 
-1. **Tool execution errors**: Caught and passed back to the model as error messages
+1. **Tool execution errors**: Caught and reported to the model without raw exception text
 2. **JSON parsing errors**: Invalid tool arguments are reported to the model
 3. **Missing tools**: Requests for non-existent tools return error messages
 4. **Iteration limits**: Prevents infinite loops with configurable max iterations
