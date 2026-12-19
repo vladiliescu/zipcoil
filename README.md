@@ -141,6 +141,9 @@ asyncio.run(main())
 contains `tool_call_id`, `tool_name`, `status` (`"success"` or `"error"`), the
 exact model-facing `content`, and `data` on structured success (`None` otherwise).
 Discarded metadata is also delivered as `None`, without changing the success status.
+Validated metadata is deep-copied immediately before delivery to a registered
+callback. Later tool mutations cannot change earlier events, and callback mutations
+cannot change tool state. No metadata copy is made without a callback.
 The callback is per run and works with `stream=True` too: it is awaited before
 the next model response, while the stream still yields only `ChatCompletionChunk`
 objects. An observer exception stops the run and reaches the caller. `Agent`

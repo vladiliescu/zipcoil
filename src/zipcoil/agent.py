@@ -2,6 +2,8 @@ import inspect
 import json
 import logging
 import math
+from copy import deepcopy
+from dataclasses import replace
 from typing import (
     Any,
     AsyncIterator,
@@ -607,6 +609,8 @@ class AsyncAgent(BaseAgent[AsyncOpenAI, Union[ToolProtocol, AsyncToolProtocol]])
                 ChatCompletionToolMessageParam(role="tool", tool_call_id=tool_call.id, content=result.content)
             )
             if on_tool_result is not None:
+                if result.data is not None:
+                    result = replace(result, data=deepcopy(result.data))
                 await on_tool_result(result)
 
         return False

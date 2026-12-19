@@ -10,6 +10,7 @@ from openai import AsyncOpenAI, OpenAI
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 
 from zipcoil import Agent, AsyncAgent, ToolResult, ToolResultEvent, tool
+from zipcoil.types import JSONValue
 
 
 def _tool_call(call_id: str, name: str, arguments: str = "{}") -> dict[str, Any]:
@@ -124,6 +125,76 @@ async def test_async_tool_results_keep_metadata_out_of_model_messages(stream: bo
             ("call_image", "create_image", "success", "Created image.", {"image_url": image_url, "details": {"count": 1}}),
         ]
     assert image_url not in repr(ToolResult("Created image.", {"image_url": image_url}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("mutate_event", [False, True])
+async def test_observer_metadata_is_an_independent_snapshot(stream: bool, mutate_event: bool) -> None:
+    events: list[ToolResultEvent] = []
+    requests: list[dict[str, Any]] = []
+    details: dict[str, JSONValue] = {"count": 0}
+    images: list[JSONValue] = []
+    data: dict[str, JSONValue] = {"details": details, "images": images}
+    executions = 0
+
+    @tool
+    async def create_image() -> ToolResult:
+        nonlocal executions
+        executions += 1
+        details["count"] = executions
+        images.append(f"/images/generated-{executions}")
+        return ToolResult("Created image.", data)
+
+    async def observe_result(event: ToolResultEvent) -> None:
+        events.append(event)
+        if mutate_event and len(events) == 1:
+            assert event.data is not None
+            event_details = event.data["details"]
+            event_images = event.data["images"]
+            assert isinstance(event_details, dict)
+            assert isinstance(event_images, list)
+            event.data["observer"] = True
+            event_details["count"] = -1
+            event_images.append("/images/observer")
+
+    def before_reply(body: dict[str, Any]) -> None:
+        assert "/images/" not in json.dumps(body)
+
+    calls = [_tool_call("call_1", "create_image"), _tool_call("call_2", "create_image")]
+    transport = _transport(calls, requests, before_reply)
+    async with AsyncOpenAI(api_key="test-key", http_client=httpx.AsyncClient(transport=transport)) as client:
+        agent = AsyncAgent(model="gpt-4o", client=client, tools=[create_image])
+        result = await agent.run(
+            [{"role": "user", "content": "Create two sample images."}],
+            stream=stream,
+            on_tool_result=observe_result,
+        )
+        if stream:
+            async for _ in cast(AsyncIterator[ChatCompletionChunk], result):
+                pass
+
+    assert data == {"details": {"count": 2}, "images": ["/images/generated-1", "/images/generated-2"]}
+    details["count"] = 3
+    images.append("/images/generated-3")
+    data["late"] = True
+
+    first_data: dict[str, JSONValue] = {
+        "details": {"count": -1 if mutate_event else 1},
+        "images": ["/images/generated-1", "/images/observer"] if mutate_event else ["/images/generated-1"],
+    }
+    if mutate_event:
+        first_data["observer"] = True
+    assert events == [
+        ToolResultEvent("call_1", "create_image", "success", "Created image.", first_data),
+        ToolResultEvent(
+            "call_2",
+            "create_image",
+            "success",
+            "Created image.",
+            {"details": {"count": 2}, "images": ["/images/generated-1", "/images/generated-2"]},
+        ),
+    ]
 
 
 @pytest.mark.asyncio
