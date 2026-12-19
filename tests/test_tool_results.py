@@ -187,6 +187,88 @@ async def test_tool_failures_emit_safe_error_events(failure: str, expected_conte
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("arguments", ['{"a": 2, "b": 3', 'not-json'], ids=["incomplete-json", "invalid-json"])
+async def test_argument_error_does_not_skip_later_tool_or_observer(arguments: str, stream: bool) -> None:
+    events: list[ToolResultEvent] = []
+    requests: list[dict[str, Any]] = []
+    executions: list[tuple[int, int]] = []
+
+    @tool
+    async def add(a: int, b: int) -> int:
+        executions.append((a, b))
+        return a + b
+
+    async def observe_result(event: ToolResultEvent) -> None:
+        events.append(event)
+
+    def before_reply(body: dict[str, Any]) -> None:
+        assert events == [
+            ToolResultEvent("call_bad", "add", "error", "Error: invalid tool arguments."),
+            ToolResultEvent("call_good", "add", "success", "5"),
+        ]
+        assert [message for message in body["messages"] if message["role"] == "tool"] == [
+            {"role": "tool", "tool_call_id": "call_bad", "content": events[0].content},
+            {"role": "tool", "tool_call_id": "call_good", "content": events[1].content},
+        ]
+
+    calls = [_tool_call("call_bad", "add", arguments), _tool_call("call_good", "add", '{"a": 2, "b": 3}')]
+    transport = _transport(calls, requests, before_reply)
+    async with AsyncOpenAI(api_key="test-key", http_client=httpx.AsyncClient(transport=transport)) as client:
+        agent = AsyncAgent(model="gpt-4o", client=client, tools=[add])
+        result = await agent.run([{"role": "user", "content": "Calculate a sum."}], stream=stream, on_tool_result=observe_result)
+        if stream:
+            chunks = [chunk async for chunk in cast(AsyncIterator[ChatCompletionChunk], result)]
+            assert all(isinstance(chunk, ChatCompletionChunk) for chunk in chunks)
+            assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "Done"
+        else:
+            assert isinstance(result, ChatCompletion)
+            assert result.choices[0].message.content == "Done"
+
+    assert executions == [(2, 3)]
+    assert len(requests) == 2
+    assert all(body["tools"] == [add.tool_schema] for body in requests)
+    assert requests[0]["tools"][0]["function"]["strict"] is True
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("arguments", ['{"a": 2, "b": 3', 'not-json'], ids=["incomplete-json", "invalid-json"])
+def test_sync_argument_error_does_not_skip_later_tool(arguments: str, stream: bool) -> None:
+    requests: list[dict[str, Any]] = []
+    executions: list[tuple[int, int]] = []
+
+    @tool
+    def add(a: int, b: int) -> int:
+        executions.append((a, b))
+        return a + b
+
+    def before_reply(body: dict[str, Any]) -> None:
+        assert [message for message in body["messages"] if message["role"] == "tool"] == [
+            {"role": "tool", "tool_call_id": "call_bad", "content": "Error: invalid tool arguments."},
+            {"role": "tool", "tool_call_id": "call_good", "content": "5"},
+        ]
+
+    calls = [_tool_call("call_bad", "add", arguments), _tool_call("call_good", "add", '{"a": 2, "b": 3}')]
+    transport = _transport(calls, requests, before_reply)
+    with OpenAI(api_key="test-key", http_client=httpx.Client(transport=transport)) as client:
+        agent = Agent(model="gpt-4o", client=client, tools=[add])
+        result = agent.run([{"role": "user", "content": "Calculate a sum."}], stream=stream)
+        if stream:
+            assert not isinstance(result, ChatCompletion)
+            chunks = list(result)
+            assert all(isinstance(chunk, ChatCompletionChunk) for chunk in chunks)
+            assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "Done"
+        else:
+            assert isinstance(result, ChatCompletion)
+            assert result.choices[0].message.content == "Done"
+
+    assert executions == [(2, 3)]
+    assert len(requests) == 2
+    assert all(body["tools"] == [add.tool_schema] for body in requests)
+    assert requests[0]["tools"][0]["function"]["strict"] is True
+
+
+@pytest.mark.asyncio
 async def test_invalid_structured_result_is_rejected_without_observer() -> None:
     requests: list[dict[str, Any]] = []
 

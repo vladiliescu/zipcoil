@@ -21,7 +21,7 @@ from typing import (
 
 from openai import NOT_GIVEN, AsyncOpenAI, NotGiven, OpenAI, Timeout
 from openai._types import Body, Headers, Query
-from openai.lib.streaming.chat import AsyncChatCompletionStream
+from openai.lib.streaming.chat import AsyncChatCompletionStream, ChatCompletionStream
 from openai.types import ChatModel, Metadata, ReasoningEffort
 from openai.types.chat import (
     ChatCompletion,
@@ -274,10 +274,11 @@ class Agent(BaseAgent[OpenAI, ToolProtocol]):
         max_iterations: int,
     ) -> Iterator[ChatCompletionChunk]:
         for _ in range(max_iterations):
-            with self.client.chat.completions.stream(
+            raw_stream = self.client.chat.completions.create(
                 model=self.model,
                 messages=mutable_messages,
                 tools=self.tool_schemas,
+                stream=True,
                 n=1,  # Only one completion at a time otherwise the logic gets messy
                 audio=audio,
                 frequency_penalty=frequency_penalty,
@@ -304,6 +305,11 @@ class Agent(BaseAgent[OpenAI, ToolProtocol]):
                 extra_query=extra_query,
                 extra_body=extra_body,
                 timeout=timeout,
+            )
+            with ChatCompletionStream(
+                raw_stream=raw_stream,
+                response_format=response_format,
+                input_tools=[],  # Zipcoil owns argument parsing and tool errors.
             ) as completion_stream:
                 for event in completion_stream:
                     if event.type == "chunk":
@@ -674,7 +680,7 @@ class AsyncAgent(BaseAgent[AsyncOpenAI, Union[ToolProtocol, AsyncToolProtocol]])
             async with AsyncChatCompletionStream(
                 raw_stream=raw_stream,
                 response_format=response_format,
-                input_tools=self.tool_schemas,
+                input_tools=[],  # Zipcoil owns argument parsing and tool errors.
             ) as completion_stream:
                 async for event in completion_stream:
                     if event.type == "chunk":
