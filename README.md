@@ -99,8 +99,11 @@ asyncio.run(main())
 Return `ToolResult` when an application needs metadata from a tool call. Zipcoil
 sends only `content` to the model. The optional `data` must be a JSON object;
 Zipcoil validates nested values and rejects non-finite numbers and Python objects
-such as bytes. Ordinary return values, including dictionaries, keep their existing
-model-facing string representation.
+such as bytes. Invalid metadata is discarded with an application-side warning
+that identifies the tool and call without including metadata values. Valid,
+non-empty `content` still reaches the model as a successful result, even without
+an observer; invalid content remains a tool-result error. Ordinary return values,
+including dictionaries, keep their existing model-facing string representation.
 
 ```python
 import asyncio
@@ -137,6 +140,7 @@ asyncio.run(main())
 `AsyncAgent.run` awaits one event per tool call, in tool-call order. Each event
 contains `tool_call_id`, `tool_name`, `status` (`"success"` or `"error"`), the
 exact model-facing `content`, and `data` on structured success (`None` otherwise).
+Discarded metadata is also delivered as `None`, without changing the success status.
 The callback is per run and works with `stream=True` too: it is awaited before
 the next model response, while the stream still yields only `ChatCompletionChunk`
 objects. An observer exception stops the run and reaches the caller. `Agent`

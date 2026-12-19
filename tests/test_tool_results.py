@@ -131,10 +131,8 @@ async def test_async_tool_results_keep_metadata_out_of_model_messages(stream: bo
     ("failure", "expected_content"),
     [
         ("exception", "Error: tool execution failed."),
-        ("nested_bytes", "Error: invalid tool result."),
-        ("non_finite", "Error: invalid tool result."),
-        ("invalid_key", "Error: invalid tool result."),
         ("empty_content", "Error: invalid tool result."),
+        ("non_string_content", "Error: invalid tool result."),
         ("malformed_args", "Error: invalid tool arguments."),
         ("nan_args", "Error: invalid tool arguments."),
         ("infinite_args", "Error: invalid tool arguments."),
@@ -152,10 +150,8 @@ async def test_tool_failures_emit_safe_error_events(failure: str, expected_conte
     if failure == "infinite_args":
         calls[0]["function"]["arguments"] = '{"value": Infinity}'
     invalid_results = {
-        "nested_bytes": ToolResult("Created image.", {"details": {"invalid": b"synthetic-data"}}),
-        "non_finite": ToolResult("Created image.", {"score": float("nan")}),
-        "invalid_key": ToolResult("Created image.", cast(Any, {1: "synthetic-data"})),
         "empty_content": ToolResult("", {"image_url": "/images/generated-1"}),
+        "non_string_content": ToolResult(cast(Any, 1), {"image_url": "/images/generated-1"}),
     }
 
     @tool
@@ -269,31 +265,79 @@ def test_sync_argument_error_does_not_skip_later_tool(arguments: str, stream: bo
 
 
 @pytest.mark.asyncio
-async def test_invalid_structured_result_is_rejected_without_observer() -> None:
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("observe", [False, True])
+@pytest.mark.parametrize("metadata_kind", ["nested_bytes", "non_finite", "invalid_key", "non_object", "recursive"])
+async def test_invalid_metadata_preserves_successful_result(
+    metadata_kind: str, stream: bool, observe: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    events: list[ToolResultEvent] = []
     requests: list[dict[str, Any]] = []
+    executions = 0
+    recursive_data: dict[str, Any] = {}
+    recursive_data["self"] = recursive_data
+    invalid_data: dict[str, Any] = {
+        "nested_bytes": {"image_url": "/images/generated-1", "nested": [b"synthetic-data"]},
+        "non_finite": {"score": float("nan")},
+        "invalid_key": {1: "synthetic-data"},
+        "non_object": ["synthetic-data"],
+        "recursive": recursive_data,
+    }
 
     @tool
     async def create_image() -> ToolResult:
-        return ToolResult("Created image.", {"nested": [b"synthetic-data"]})
+        nonlocal executions
+        executions += 1
+        return ToolResult("Created image.", invalid_data[metadata_kind])
+
+    async def observe_result(event: ToolResultEvent) -> None:
+        events.append(event)
 
     def before_reply(body: dict[str, Any]) -> None:
         tool_message = next(message for message in body["messages"] if message["role"] == "tool")
-        assert tool_message["content"] == "Error: invalid tool result."
+        assert tool_message == {"role": "tool", "tool_call_id": "call_1", "content": "Created image."}
+        assert events == ([ToolResultEvent("call_1", "create_image", "success", "Created image.")] if observe else [])
 
     transport = _transport([_tool_call("call_1", "create_image")], requests, before_reply)
-    async with AsyncOpenAI(api_key="test-key", http_client=httpx.AsyncClient(transport=transport)) as client:
-        agent = AsyncAgent(model="gpt-4o", client=client, tools=[create_image])
-        await agent.run([{"role": "user", "content": "Create a sample image."}])
+    with caplog.at_level(logging.WARNING, logger="zipcoil.agent"):
+        async with AsyncOpenAI(api_key="test-key", http_client=httpx.AsyncClient(transport=transport)) as client:
+            agent = AsyncAgent(model="gpt-4o", client=client, tools=[create_image])
+            result = await agent.run(
+                [{"role": "user", "content": "Create a sample image."}],
+                stream=stream,
+                on_tool_result=observe_result if observe else None,
+            )
+            if stream:
+                chunks = [chunk async for chunk in cast(AsyncIterator[ChatCompletionChunk], result)]
+                assert all(isinstance(chunk, ChatCompletionChunk) for chunk in chunks)
+                assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "Done"
+            else:
+                assert isinstance(result, ChatCompletion)
+                assert result.choices[0].message.content == "Done"
 
+    assert executions == 1
     assert len(requests) == 2
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.WARNING
+    assert "invalid metadata" in caplog.text
+    assert "create_image" in caplog.text
+    assert "call_1" in caplog.text
+    for private_data in ("synthetic-data", "/images/generated-1"):
+        assert private_data not in json.dumps(requests)
+        assert private_data not in caplog.text
 
 
-def test_sync_agent_sends_only_structured_content() -> None:
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("invalid_metadata", [False, True])
+def test_sync_agent_sends_only_structured_content(stream: bool, invalid_metadata: bool) -> None:
     requests: list[dict[str, Any]] = []
 
     @tool
     def create_image() -> ToolResult:
-        return ToolResult("Created image.", {"image_url": "/images/generated-1"})
+        data: dict[str, Any] = {"image_url": "/images/generated-1"}
+        if invalid_metadata:
+            data["invalid"] = b"synthetic-data"
+        return ToolResult("Created image.", data)
 
     def before_reply(body: dict[str, Any]) -> None:
         tool_message = next(message for message in body["messages"] if message["role"] == "tool")
@@ -303,9 +347,16 @@ def test_sync_agent_sends_only_structured_content() -> None:
     transport = _transport([_tool_call("call_1", "create_image")], requests, before_reply)
     with OpenAI(api_key="test-key", http_client=httpx.Client(transport=transport)) as client:
         agent = Agent(model="gpt-4o", client=client, tools=[create_image])
-        result = agent.run([{"role": "user", "content": "Create a sample image."}])
+        result = agent.run([{"role": "user", "content": "Create a sample image."}], stream=stream)
+        if stream:
+            assert not isinstance(result, ChatCompletion)
+            chunks = list(result)
+            assert all(isinstance(chunk, ChatCompletionChunk) for chunk in chunks)
+            assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "Done"
+        else:
+            assert isinstance(result, ChatCompletion)
+            assert result.choices[0].message.content == "Done"
 
-    assert isinstance(result, ChatCompletion)
     assert len(requests) == 2
 
 

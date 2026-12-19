@@ -96,17 +96,16 @@ class BaseAgent(Generic[ClientT, ToolT]):
 
     def _finalize_tool_result(self, tool_call_id: str, name: str, result: object) -> ToolResultEvent:
         if isinstance(result, ToolResult):
-            try:
-                valid = (
-                    isinstance(result.content, str)
-                    and bool(result.content)
-                    and (result.data is None or (type(result.data) is dict and _is_json_value(result.data)))
-                )
-            except RecursionError:
-                valid = False
-            if not valid:
+            if not isinstance(result.content, str) or not result.content:
                 return self._tool_error(tool_call_id, name, "Error: invalid tool result.")
             content, data = result.content, result.data
+            try:
+                valid_data = data is None or (type(data) is dict and _is_json_value(data))
+            except RecursionError:
+                valid_data = False
+            if not valid_data:
+                self.log.warning("Tool `%s` returned invalid metadata for call `%s`; metadata discarded", name, tool_call_id)
+                data = None
         else:
             content, data = result if isinstance(result, str) else str(result), None
 
