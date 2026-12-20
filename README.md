@@ -69,53 +69,142 @@ You can inspect the generated schema with `add.tool_schema`. In the
 The calculator's `MathOp` enum gives it four integer choices. When the model
 sends `3`, the tool uses `MathOp(operation)` to get `MathOp.MULTIPLY`.
 
-[Async](#async) · [Azure OpenAI](#azure-openai) · [Streaming](#streaming-output)
+## Structured tool results
 
-## Async
+Return a `ToolResult` to give the model and your application different
+information. Zipcoil sends only `content` to the model. Your application
+can also read `data`.
 
-Use `AsyncAgent` with `AsyncOpenAI`. This complete example uses the same `OPENAI_API_KEY` environment variable:
+Here are a few examples of how you might use `content` and `data` in your own tools.
+
+| Tool | What the model receives in `content` | What your app can use from `data` |
+| --- | --- | --- |
+| Create a task | Confirmation with the task title | Task ID for a link |
+| Generate an image | A description of the image | URL and dimensions for a preview |
+| Search documents | Relevant passages | Document IDs and URLs for citations |
+| Generate a report | A summary of the findings | File path for a download |
+
+A plain dictionary goes to the model as text, including all its fields.
+
+Zipcoil supports two consumption scenarios
+
+### A. Process tool results after execution
+
+Suppose a user asks your to-do app to add two tasks. The model can confirm
+both in one reply, but your app needs each task's ID to build a link to it.
+
+By default, Zipcoil adds one event per tool call to `result.tool_results`.
+Each call to `create_task` puts the task's ID and title in `event.data`.
 
 ```python
-import asyncio
+from openai import OpenAI
+from zipcoil import Agent, ToolResult, tool
 
-from openai import AsyncOpenAI
-from zipcoil import AsyncAgent, tool
+tasks: dict[int, str] = {}
 
 
 @tool
-async def add(a: int, b: int) -> int:
-    """Add two numbers.
-
-    Args:
-        a: First number.
-        b: Second number.
-    """
-    return a + b
-
-
-async def main() -> None:
-    async with AsyncOpenAI() as client:
-        agent = AsyncAgent(model="gpt-4o", client=client, tools=[add])
-        messages = [{"role": "user", "content": "What is 17 + 25?"}]
-        result = await agent.run(messages)
-        print(result.choices[0].message.content)
+def create_task(title: str) -> ToolResult:
+    """Add a task to the list."""
+    task_id = len(tasks) + 1
+    tasks[task_id] = title
+    return ToolResult(
+        content=f"Created task '{title}'.",
+        data={"task_id": task_id, "title": title},
+    )
 
 
-asyncio.run(main())
+agent = Agent(model="gpt-4o", client=OpenAI(), tools=[create_task])
+result = agent.run(
+    [{"role": "user", "content": "Add 'Draft release notes' and 'Update changelog' to my to-do list."}]
+)
+
+print(result.choices[0].message.content)
+for event in result.tool_results:
+    if event.data:
+        print(f"{event.data['title']} → /tasks/{event.data['task_id']}")
 ```
 
-`AsyncAgent` accepts both sync and async tools and awaits async tools. Sync tools run inline, so blocking I/O in them will block the event loop.
+[tool_results.py](tests/code_samples/tool_results.py) uses the IDs to look up
+the original records.
 
-### Structured tool results
+### B. React to tool results immediately
 
-Return `ToolResult` when an application needs metadata from a tool call. Zipcoil
-sends only `content` to the model. The optional `data` must be a JSON object;
-Zipcoil validates nested values and rejects non-finite numbers and Python objects
-such as bytes. Invalid metadata is discarded with an application-side warning
-that identifies the tool and call without including metadata values. Valid,
-non-empty `content` still reaches the model as a successful result, even without
-an observer; invalid content remains a tool-result error. Ordinary return values,
-including dictionaries, keep their existing model-facing string representation.
+asyncio.run(main())
+In an interactive app, you might want to show the first image while the
+agent is still working on the second. Pass a callback to `on_tool_result`.
+Zipcoil calls it after each tool finishes, before the next tool or model request.
+
+Here your application supplies `generate_image` and `display_image`. For a
+runnable version that creates SVG files locally, see
+[streaming_async.py](tests/code_samples/streaming_async.py).
+
+```python
+from openai import OpenAI
+from zipcoil import Agent, ToolResult, ToolResultEvent, tool
+
+
+@tool
+def create_image(prompt: str) -> ToolResult:
+    """Generate an image from a description."""
+    image = generate_image(prompt)
+    return ToolResult(
+        content=f"Created an image of {prompt}.",
+        data={"url": image.url, "width": image.width, "height": image.height},
+    )
+
+
+def on_result(event: ToolResultEvent) -> None:
+    if event.tool_name == "create_image" and event.data:
+        display_image(event.data["url"])
+
+
+agent = Agent(model="gpt-4o", client=OpenAI(), tools=[create_image])
+image_messages = [{"role": "user", "content": "Draw two views of the same lighthouse, one at dawn and one at dusk."}]
+result = agent.run(image_messages, on_tool_result=on_result)
+```
+
+Both consumption patterns work together. You can show each preview in the
+callback and later use `result.tool_results` to save the gallery.
+
+### Controlling memory retention
+
+The completion or stream keeps the results of every tool call in memory.
+For long runs or large payloads, use `no_tool_results=True` to skip collection.
+The callback still runs and `.tool_results` stays empty.
+
+```python
+result = agent.run(image_messages, on_tool_result=on_result, no_tool_results=True)
+```
+
+## Streaming Output
+
+To show images as they're ready and stream the model's commentary, use the
+same image tool and callback with `stream=True`.
+
+```python
+stream = agent.run(
+    [{"role": "user", "content": "Design three posters for a rooftop jazz concert. Which one would you pick?"}],
+    stream=True,
+    on_tool_result=on_result,
+)
+
+for chunk in stream:
+    for choice in chunk.choices:
+        if choice.delta.content:
+            print(choice.delta.content, end="", flush=True)
+
+print(f"\nCompleted {len(stream.tool_results)} tool calls.")
+```
+
+The stream yields only OpenAI `ChatCompletionChunk` objects. Its
+`tool_results` list starts empty and grows as you consume the stream. If you
+stop early, you'll see only the calls that have finished so far.
+
+## Async
+
+Use `AsyncAgent` with `AsyncOpenAI`. You can reuse the synchronous `create_task`
+tool above and pass either a sync or an async callback.
 
 ```python
 import asyncio
