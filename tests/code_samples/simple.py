@@ -1,38 +1,26 @@
-import logging
+"""Weather and arithmetic with typed tool arguments."""
+
 import os
 from enum import Enum
+from typing import Literal
 
-from openai import AzureOpenAI
-from openai.types.chat import ChatCompletionUserMessageParam
+from openai import OpenAI
 
 from zipcoil import Agent, tool
 
-logging.basicConfig(
-    level=logging.INFO,  # show INFO and above
-    format="%(asctime)s %(levelname)s: %(message)s",
-)
 
-# Initialize OpenAI client
-# client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-# or the Azure OpenAI client
-client = AzureOpenAI(
-    api_key=os.getenv("AZURE_OPENAI_API_KEY") or "",
-    azure_endpoint=os.getenv("AZURE_OPENAI_API_BASE") or "",
-    api_version=os.getenv("AZURE_OPENAI_API_VERSION") or "",
-)
-
-
-# Define tools using the @tool decorator
 @tool
-def get_weather(city: str, unit: str = "celsius") -> str:
-    """Get the current weather for a city.
+def get_weather(city: str, unit: Literal["celsius", "fahrenheit"] = "celsius") -> str:
+    """Get the temperature for a city.
 
     Args:
-        city: The name of the city
-        unit: Temperature unit (celsius or fahrenheit)
+        city: City name.
+        unit: Temperature scale.
     """
-    # Your weather API call here
-    return f"The weather in {city} is 22°{unit[0].upper()}"
+    temperature = 20.0
+    if unit == "fahrenheit":
+        temperature = temperature * 9 / 5 + 32
+    return f"The temperature in {city} is {temperature:g}°{unit[0].upper()}."
 
 
 class MathOp(Enum):
@@ -47,33 +35,32 @@ def calculate(x: float, y: float, operation: MathOp) -> float:
     """Perform a mathematical calculation.
 
     Args:
-        x: First number
-        y: Second number
+        x: First operand.
+        y: Second operand.
         operation: Operation to perform (add, subtract, multiply, divide)
     """
-    # normalise int -> MathOp
-    if isinstance(operation, int):
-        try:
-            operation = MathOp(operation)
-        except ValueError as exc:
-            raise ValueError(f"Unsupported operation value: {operation}") from exc
-
     operations = {
-        MathOp.ADD: x + y,
-        MathOp.SUBTRACT: x - y,
-        MathOp.MULTIPLY: x * y,
-        MathOp.DIVIDE: x / y if y != 0 else float("inf"),
+        MathOp.ADD: lambda: x + y,
+        MathOp.SUBTRACT: lambda: x - y,
+        MathOp.MULTIPLY: lambda: x * y,
+        MathOp.DIVIDE: lambda: x / y if y != 0 else float("inf"),
     }
-    return operations.get(operation, 0)
+    return operations[MathOp(operation)]()
 
 
-# Create an agent with tools
-agent = Agent(model="gpt-4o", client=client, tools=[get_weather, calculate])
+def main() -> None:
+    with OpenAI() as client:
+        agent = Agent(model=os.getenv("OPENAI_MODEL", "gpt-4o"), client=client, tools=[get_weather, calculate])
+        result = agent.run(
+            [
+                {
+                    "role": "user",
+                    "content": "What's the weather like in Paris? Also calculate 15 * 23.",
+                }
+            ]
+        )
+        print(result.choices[0].message.content)
 
-# Run a conversation
-messages: list[ChatCompletionUserMessageParam] = [
-    {"role": "user", "content": "What's the weather in Paris? Also calculate 15 * 23."}
-]
 
-result = agent.run(messages)
-print(result.choices[0].message.content)
+if __name__ == "__main__":
+    main()
