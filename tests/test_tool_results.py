@@ -318,7 +318,7 @@ async def test_tool_failures_emit_safe_error_events(
         pytest.param('{"a": -1e999, "b": 3}', id="negative-overflow"),
         pytest.param('{"a": {"values": [1e999]}, "b": 3}', id="nested-overflow"),
         pytest.param("[]", id="non-object"),
-        pytest.param('{"a":' + "[" * 400 + "0" + "]" * 400 + ',"b":3}', id="deep-validation"),
+        pytest.param('{"a":' + "[" * 400 + "NaN" + "]" * 400 + ',"b":3}', id="deep-validation"),
         pytest.param('{"a":' + "[" * 2000 + "0" + "]" * 2000 + ',"b":3}', id="deep-json"),
     ],
 )
@@ -379,7 +379,7 @@ async def test_argument_error_does_not_skip_later_tool_or_observer(arguments: st
         pytest.param('{"a": -1e999, "b": 3}', id="negative-overflow"),
         pytest.param('{"a": {"values": [1e999]}, "b": 3}', id="nested-overflow"),
         pytest.param("[]", id="non-object"),
-        pytest.param('{"a":' + "[" * 400 + "0" + "]" * 400 + ',"b":3}', id="deep-validation"),
+        pytest.param('{"a":' + "[" * 400 + "NaN" + "]" * 400 + ',"b":3}', id="deep-validation"),
         pytest.param('{"a":' + "[" * 2000 + "0" + "]" * 2000 + ',"b":3}', id="deep-json"),
     ],
 )
