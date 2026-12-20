@@ -4,13 +4,15 @@ import logging
 import math
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from typing import (
     Any,
-    AsyncIterator,
+    AsyncGenerator,
+    Callable,
     Dict,
+    Generator,
     Generic,
     Iterable,
-    Iterator,
     List,
     Literal,
     Optional,
@@ -37,7 +39,16 @@ from openai.types.chat import (
     completion_create_params,
 )
 
-from zipcoil.types import AsyncToolProtocol, ToolProtocol, ToolResult, ToolResultEvent, ToolResultObserver
+from zipcoil.types import (
+    AgentCompletion,
+    AgentStream,
+    AsyncAgentStream,
+    AsyncToolProtocol,
+    ToolProtocol,
+    ToolResult,
+    ToolResultEvent,
+    ToolResultObserver,
+)
 
 ClientT = TypeVar("ClientT", OpenAI, AsyncOpenAI)
 ToolT = TypeVar("ToolT", bound=Union[ToolProtocol, AsyncToolProtocol])
@@ -101,7 +112,9 @@ class BaseAgent(Generic[ClientT, ToolT]):
             except RecursionError:
                 valid_data = False
             if not valid_data:
-                self.log.warning("Tool `%s` returned invalid metadata for call `%s`; metadata discarded", name, tool_call_id)
+                self.log.warning(
+                    "Tool `%s` returned invalid metadata for call `%s`; metadata discarded", name, tool_call_id
+                )
                 data = None
         else:
             content, data = result if isinstance(result, str) else str(result), None
@@ -120,6 +133,19 @@ class BaseAgent(Generic[ClientT, ToolT]):
             return name, args if isinstance(args, dict) and _is_json_value(args) else None
         except (json.JSONDecodeError, ValueError, TypeError, RecursionError):
             return name, None
+
+    def _record_tool_result(
+        self,
+        result: ToolResultEvent,
+        tool_results: list[ToolResultEvent],
+        on_tool_result: ToolResultObserver | None,
+        no_tool_results: bool,
+    ) -> ToolResultEvent:
+        if not no_tool_results:
+            tool_results.append(replace(result, data=deepcopy(result.data)) if result.data is not None else result)
+        if on_tool_result is not None and result.data is not None:
+            return replace(result, data=deepcopy(result.data))
+        return result
 
 
 class Agent(BaseAgent[OpenAI, ToolProtocol]):
@@ -213,7 +239,12 @@ class Agent(BaseAgent[OpenAI, ToolProtocol]):
         )
 
     def _append_tool_results(
-        self, completion: ChatCompletion, mutable_messages: list[ChatCompletionMessageParam]
+        self,
+        completion: ChatCompletion,
+        mutable_messages: list[ChatCompletionMessageParam],
+        tool_results: list[ToolResultEvent],
+        on_tool_result: Callable[[ToolResultEvent], None] | None,
+        no_tool_results: bool,
     ) -> bool:
         completion_choice = completion.choices[0]
         if completion_choice.finish_reason == "stop":
@@ -235,6 +266,16 @@ class Agent(BaseAgent[OpenAI, ToolProtocol]):
             mutable_messages.append(
                 ChatCompletionToolMessageParam(role="tool", tool_call_id=tool_call.id, content=result.content)
             )
+            result = self._record_tool_result(result, tool_results, on_tool_result, no_tool_results)
+            if on_tool_result is not None:
+                notification = on_tool_result(result)
+                if inspect.isawaitable(notification):
+                    if inspect.iscoroutine(notification):
+                        notification.close()
+                    raise ValueError(
+                        "Tool result callback returned an awaitable, but this agent is synchronous. "
+                        "Please use AsyncAgent instead."
+                    )
 
         return False
 
@@ -267,7 +308,10 @@ class Agent(BaseAgent[OpenAI, ToolProtocol]):
         extra_body: Body | None,
         timeout: float | Timeout | None | NotGiven,
         max_iterations: int,
-    ) -> Iterator[ChatCompletionChunk]:
+        tool_results: list[ToolResultEvent],
+        on_tool_result: Callable[[ToolResultEvent], None] | None,
+        no_tool_results: bool,
+    ) -> Generator[ChatCompletionChunk, None, None]:
         for _ in range(max_iterations):
             raw_stream = self.client.chat.completions.create(
                 model=self.model,
@@ -311,7 +355,7 @@ class Agent(BaseAgent[OpenAI, ToolProtocol]):
                         yield event.chunk
                 completion = completion_stream.get_final_completion()
 
-            if self._append_tool_results(completion, mutable_messages):
+            if self._append_tool_results(completion, mutable_messages, tool_results, on_tool_result, no_tool_results):
                 return
 
         raise RuntimeError(f"Maximum iterations ({max_iterations}) reached without completion")
@@ -348,7 +392,9 @@ class Agent(BaseAgent[OpenAI, ToolProtocol]):
         extra_body: Body | None = None,
         timeout: float | Timeout | None | NotGiven = NOT_GIVEN,
         max_iterations: int = 10,
-    ) -> Iterator[ChatCompletionChunk]: ...
+        on_tool_result: Callable[[ToolResultEvent], None] | None = None,
+        no_tool_results: bool = False,
+    ) -> AgentStream: ...
 
     @overload
     def run(
@@ -382,7 +428,9 @@ class Agent(BaseAgent[OpenAI, ToolProtocol]):
         extra_body: Body | None = None,
         timeout: float | Timeout | None | NotGiven = NOT_GIVEN,
         max_iterations: int = 10,
-    ) -> ChatCompletion: ...
+        on_tool_result: Callable[[ToolResultEvent], None] | None = None,
+        no_tool_results: bool = False,
+    ) -> AgentCompletion: ...
 
     def run(
         self,
@@ -418,37 +466,54 @@ class Agent(BaseAgent[OpenAI, ToolProtocol]):
         extra_body: Body | None = None,
         timeout: float | Timeout | None | NotGiven = NOT_GIVEN,
         max_iterations: int = 10,
-    ) -> ChatCompletion | Iterator[ChatCompletionChunk]:
+        *,
+        on_tool_result: Callable[[ToolResultEvent], None] | None = None,
+        no_tool_results: bool = False,
+    ) -> AgentCompletion | AgentStream:
+        callback = on_tool_result
+        while isinstance(callback, partial):
+            callback = callback.func
+        if inspect.iscoroutinefunction(callback) or inspect.iscoroutinefunction(getattr(callback, "__call__", None)):
+            raise ValueError(
+                "Tool result callback is async, but this agent is synchronous. Please use AsyncAgent instead."
+            )
         mutable_messages = list(messages)
+        tool_results: list[ToolResultEvent] = []
         if stream:
-            return self._stream_run(
-                mutable_messages=mutable_messages,
-                audio=audio,
-                frequency_penalty=frequency_penalty,
-                logit_bias=logit_bias,
-                logprobs=logprobs,
-                max_completion_tokens=max_completion_tokens,
-                max_tokens=max_tokens,
-                metadata=metadata,
-                modalities=modalities,
-                prediction=prediction,
-                presence_penalty=presence_penalty,
-                reasoning_effort=reasoning_effort,
-                response_format=response_format,
-                seed=seed,
-                service_tier=service_tier,
-                stop=stop,
-                store=store,
-                stream_options=stream_options,
-                temperature=temperature,
-                top_logprobs=top_logprobs,
-                top_p=top_p,
-                user=user,
-                extra_headers=extra_headers,
-                extra_query=extra_query,
-                extra_body=extra_body,
-                timeout=timeout,
-                max_iterations=max_iterations,
+            return AgentStream(
+                self._stream_run(
+                    mutable_messages=mutable_messages,
+                    audio=audio,
+                    frequency_penalty=frequency_penalty,
+                    logit_bias=logit_bias,
+                    logprobs=logprobs,
+                    max_completion_tokens=max_completion_tokens,
+                    max_tokens=max_tokens,
+                    metadata=metadata,
+                    modalities=modalities,
+                    prediction=prediction,
+                    presence_penalty=presence_penalty,
+                    reasoning_effort=reasoning_effort,
+                    response_format=response_format,
+                    seed=seed,
+                    service_tier=service_tier,
+                    stop=stop,
+                    store=store,
+                    stream_options=stream_options,
+                    temperature=temperature,
+                    top_logprobs=top_logprobs,
+                    top_p=top_p,
+                    user=user,
+                    extra_headers=extra_headers,
+                    extra_query=extra_query,
+                    extra_body=extra_body,
+                    timeout=timeout,
+                    max_iterations=max_iterations,
+                    tool_results=tool_results,
+                    on_tool_result=on_tool_result,
+                    no_tool_results=no_tool_results,
+                ),
+                tool_results,
             )
 
         for _ in range(max_iterations):
@@ -481,8 +546,8 @@ class Agent(BaseAgent[OpenAI, ToolProtocol]):
                 timeout=timeout,
             )
 
-            if self._append_tool_results(completion, mutable_messages):
-                return completion
+            if self._append_tool_results(completion, mutable_messages, tool_results, on_tool_result, no_tool_results):
+                return AgentCompletion.from_completion(completion, tool_results)
 
         raise RuntimeError(f"Maximum iterations ({max_iterations}) reached without completion")
 
@@ -580,7 +645,9 @@ class AsyncAgent(BaseAgent[AsyncOpenAI, Union[ToolProtocol, AsyncToolProtocol]])
         self,
         completion: ChatCompletion,
         mutable_messages: list[ChatCompletionMessageParam],
+        tool_results: list[ToolResultEvent],
         on_tool_result: ToolResultObserver | None,
+        no_tool_results: bool,
     ) -> bool:
         completion_choice = completion.choices[0]
         if completion_choice.finish_reason == "stop":
@@ -602,10 +669,11 @@ class AsyncAgent(BaseAgent[AsyncOpenAI, Union[ToolProtocol, AsyncToolProtocol]])
             mutable_messages.append(
                 ChatCompletionToolMessageParam(role="tool", tool_call_id=tool_call.id, content=result.content)
             )
+            result = self._record_tool_result(result, tool_results, on_tool_result, no_tool_results)
             if on_tool_result is not None:
-                if result.data is not None:
-                    result = replace(result, data=deepcopy(result.data))
-                await on_tool_result(result)
+                notification = on_tool_result(result)
+                if inspect.isawaitable(notification):
+                    await notification
 
         return False
 
@@ -638,8 +706,10 @@ class AsyncAgent(BaseAgent[AsyncOpenAI, Union[ToolProtocol, AsyncToolProtocol]])
         extra_body: Body | None,
         timeout: float | Timeout | None | NotGiven,
         max_iterations: int,
+        tool_results: list[ToolResultEvent],
         on_tool_result: ToolResultObserver | None,
-    ) -> AsyncIterator[ChatCompletionChunk]:
+        no_tool_results: bool,
+    ) -> AsyncGenerator[ChatCompletionChunk, None]:
         # The SDK's async .stream() helper rejects non-strict tools; use its wrapper directly.
         for _ in range(max_iterations):
             raw_stream = await self.client.chat.completions.create(
@@ -684,7 +754,9 @@ class AsyncAgent(BaseAgent[AsyncOpenAI, Union[ToolProtocol, AsyncToolProtocol]])
                         yield event.chunk
                 completion = await completion_stream.get_final_completion()
 
-            if await self._append_tool_results(completion, mutable_messages, on_tool_result):
+            if await self._append_tool_results(
+                completion, mutable_messages, tool_results, on_tool_result, no_tool_results
+            ):
                 return
 
         raise RuntimeError(f"Maximum iterations ({max_iterations}) reached without completion")
@@ -722,7 +794,8 @@ class AsyncAgent(BaseAgent[AsyncOpenAI, Union[ToolProtocol, AsyncToolProtocol]])
         timeout: float | Timeout | None | NotGiven = NOT_GIVEN,
         max_iterations: int = 10,
         on_tool_result: ToolResultObserver | None = None,
-    ) -> AsyncIterator[ChatCompletionChunk]: ...
+        no_tool_results: bool = False,
+    ) -> AsyncAgentStream: ...
 
     @overload
     async def run(
@@ -757,7 +830,8 @@ class AsyncAgent(BaseAgent[AsyncOpenAI, Union[ToolProtocol, AsyncToolProtocol]])
         timeout: float | Timeout | None | NotGiven = NOT_GIVEN,
         max_iterations: int = 10,
         on_tool_result: ToolResultObserver | None = None,
-    ) -> ChatCompletion: ...
+        no_tool_results: bool = False,
+    ) -> AgentCompletion: ...
 
     async def run(
         self,
@@ -793,39 +867,47 @@ class AsyncAgent(BaseAgent[AsyncOpenAI, Union[ToolProtocol, AsyncToolProtocol]])
         extra_body: Body | None = None,
         timeout: float | Timeout | None | NotGiven = NOT_GIVEN,
         max_iterations: int = 10,
+        *,
         on_tool_result: ToolResultObserver | None = None,
-    ) -> ChatCompletion | AsyncIterator[ChatCompletionChunk]:
+        no_tool_results: bool = False,
+    ) -> AgentCompletion | AsyncAgentStream:
         mutable_messages = list(messages)
+        tool_results: list[ToolResultEvent] = []
         if stream:
-            return self._stream_run(
-                mutable_messages=mutable_messages,
-                audio=audio,
-                frequency_penalty=frequency_penalty,
-                logit_bias=logit_bias,
-                logprobs=logprobs,
-                max_completion_tokens=max_completion_tokens,
-                max_tokens=max_tokens,
-                metadata=metadata,
-                modalities=modalities,
-                prediction=prediction,
-                presence_penalty=presence_penalty,
-                reasoning_effort=reasoning_effort,
-                response_format=response_format,
-                seed=seed,
-                service_tier=service_tier,
-                stop=stop,
-                store=store,
-                stream_options=stream_options,
-                temperature=temperature,
-                top_logprobs=top_logprobs,
-                top_p=top_p,
-                user=user,
-                extra_headers=extra_headers,
-                extra_query=extra_query,
-                extra_body=extra_body,
-                timeout=timeout,
-                max_iterations=max_iterations,
-                on_tool_result=on_tool_result,
+            return AsyncAgentStream(
+                self._stream_run(
+                    mutable_messages=mutable_messages,
+                    audio=audio,
+                    frequency_penalty=frequency_penalty,
+                    logit_bias=logit_bias,
+                    logprobs=logprobs,
+                    max_completion_tokens=max_completion_tokens,
+                    max_tokens=max_tokens,
+                    metadata=metadata,
+                    modalities=modalities,
+                    prediction=prediction,
+                    presence_penalty=presence_penalty,
+                    reasoning_effort=reasoning_effort,
+                    response_format=response_format,
+                    seed=seed,
+                    service_tier=service_tier,
+                    stop=stop,
+                    store=store,
+                    stream_options=stream_options,
+                    temperature=temperature,
+                    top_logprobs=top_logprobs,
+                    top_p=top_p,
+                    user=user,
+                    extra_headers=extra_headers,
+                    extra_query=extra_query,
+                    extra_body=extra_body,
+                    timeout=timeout,
+                    max_iterations=max_iterations,
+                    tool_results=tool_results,
+                    on_tool_result=on_tool_result,
+                    no_tool_results=no_tool_results,
+                ),
+                tool_results,
             )
 
         for _ in range(max_iterations):
@@ -857,7 +939,9 @@ class AsyncAgent(BaseAgent[AsyncOpenAI, Union[ToolProtocol, AsyncToolProtocol]])
                 extra_body=extra_body,
                 timeout=timeout,
             )
-            if await self._append_tool_results(completion, mutable_messages, on_tool_result):
-                return completion
+            if await self._append_tool_results(
+                completion, mutable_messages, tool_results, on_tool_result, no_tool_results
+            ):
+                return AgentCompletion.from_completion(completion, tool_results)
 
         raise RuntimeError(f"Maximum iterations ({max_iterations}) reached without completion")
