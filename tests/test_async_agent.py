@@ -1,203 +1,94 @@
 import asyncio
 import json
-from typing import cast
-from unittest.mock import AsyncMock, Mock
+from typing import Any, assert_type
 
+import httpx
 import pytest
-from openai.types.chat import ChatCompletionUserMessageParam
+from openai import AsyncOpenAI
 
-from zipcoil import AsyncAgent, tool
+from zipcoil import AgentCompletion, AsyncAgent, ToolResultEvent, tool
+from zipcoil.types import AsyncToolProtocol, ToolProtocol
 
 
 @pytest.mark.asyncio
-async def test_async_agent_with_async_tools():
+@pytest.mark.parametrize("scenario", ["async", "mixed", "error"])
+async def test_async_agent_tools(scenario: str) -> None:
     @tool
     async def add_async(a: int, b: int) -> int:
-        """Add two numbers asynchronously."""
-        await asyncio.sleep(0.001)  # Simulate async work
+        await asyncio.sleep(0)
         return a + b
 
     @tool
     async def multiply_async(x: int, y: int) -> int:
-        """Multiply two numbers asynchronously."""
-        await asyncio.sleep(0.001)  # Simulate async work
+        await asyncio.sleep(0)
         return x * y
-
-    mock_client = AsyncMock()
-
-    # Second call returns stop
-    def side_effect(*args, **kwargs):
-        if mock_client.chat.completions.create.call_count == 1:
-            # First call - tool calls
-            result = AsyncMock()
-            result.choices = [AsyncMock()]
-            result.choices[0].finish_reason = "tool_calls"
-            result.choices[0].message.tool_calls = [
-                AsyncMock(id="call_1", function=AsyncMock(name="add_async", arguments='{"a": 5, "b": 3}')),
-                AsyncMock(id="call_2", function=AsyncMock(name="multiply_async", arguments='{"x": 4, "y": 2}')),
-            ]
-            result.choices[0].message.tool_calls[0].function.name = "add_async"
-            result.choices[0].message.tool_calls[0].function.arguments = '{"a": 5, "b": 3}'
-            result.choices[0].message.tool_calls[1].function.name = "multiply_async"
-            result.choices[0].message.tool_calls[1].function.arguments = '{"x": 4, "y": 2}'
-            return result
-        else:
-            # Second call - stop
-            result = AsyncMock()
-            result.choices = [AsyncMock()]
-            result.choices[0].finish_reason = "stop"
-            result.choices[0].message.content = "Done"
-            return result
-
-    mock_client.chat.completions.create.side_effect = side_effect
-
-    agent = AsyncAgent(model="gpt-4", client=mock_client, tools=[add_async, multiply_async])
-
-    # Test
-    messages = [cast(ChatCompletionUserMessageParam, {"role": "user", "content": "Do some math"})]
-    result = await agent.run(messages)
-
-    # Assertions
-    assert result.choices[0].finish_reason == "stop"
-    assert mock_client.chat.completions.create.call_count == 2
-    assert len(agent.tools) == 2
-    assert "add_async" in agent.tool_map
-    assert "multiply_async" in agent.tool_map
-
-
-@pytest.mark.asyncio
-async def test_async_agent_with_mixed_sync_async_tools():
-    @tool
-    async def add_async(a: int, b: int) -> int:
-        """Add two numbers asynchronously."""
-        await asyncio.sleep(0.001)
-        return a + b
 
     @tool
     def subtract_sync(a: int, b: int) -> int:
-        """Subtract two numbers synchronously."""
         return a - b
 
-    # Mock client
-    mock_client = AsyncMock()
-
-    def side_effect(*args, **kwargs):
-        if mock_client.chat.completions.create.call_count == 1:
-            # First call - tool calls
-            result = Mock()
-            result.choices = [Mock()]
-            result.choices[0].finish_reason = "tool_calls"
-            result.choices[0].message.tool_calls = [
-                Mock(id="call_1", function=Mock(name="add_async", arguments='{"a": 10, "b": 5}')),
-                Mock(id="call_2", function=Mock(name="subtract_sync", arguments='{"a": 20, "b": 8}')),
-            ]
-            result.choices[0].message.tool_calls[0].function.name = "add_async"
-            result.choices[0].message.tool_calls[0].function.arguments = '{"a": 10, "b": 5}'
-            result.choices[0].message.tool_calls[1].function.name = "subtract_sync"
-            result.choices[0].message.tool_calls[1].function.arguments = '{"a": 20, "b": 8}'
-            return result
-        else:
-            # Second call - stop
-            result = Mock()
-            result.choices = [Mock()]
-            result.choices[0].finish_reason = "stop"
-            result.choices[0].message.content = "Mixed calculations done"
-            return result
-
-    mock_client.chat.completions.create.side_effect = side_effect
-
-    # Create agent
-    agent = AsyncAgent(model="gpt-4", client=mock_client, tools=[add_async, subtract_sync])
-
-    # Test
-    messages = [cast(ChatCompletionUserMessageParam, {"role": "user", "content": "Do mixed calculations"})]
-    result = await agent.run(messages)
-
-    # Assertions
-    assert result.choices[0].finish_reason == "stop"
-    assert result.choices[0].message.content == "Mixed calculations done"
-    assert mock_client.chat.completions.create.call_count == 2
-    assert len(agent.tools) == 2
-    assert "add_async" in agent.tool_map
-    assert "subtract_sync" in agent.tool_map
-
-    # Verify both sync and async tools are properly handled
-    calls = mock_client.chat.completions.create.call_args_list
-    final_messages = calls[1][1]["messages"]
-
-    # Should have tool responses
-    tool_responses = [msg for msg in final_messages if msg.get("role") == "tool"]
-    assert len(tool_responses) == 2
-
-    # Parse content values robustly (JSON or raw) and compare without assuming order
-    def _to_int(value):
-        if isinstance(value, str):
-            try:
-                value = json.loads(value)
-            except Exception:
-                pass
-        if isinstance(value, (int, float)):
-            return int(value)
-        try:
-            return int(value)
-        except Exception:
-            pytest.fail(f"Unexpected tool content format: {value!r}")
-
-    contents = {_to_int(msg["content"]) for msg in tool_responses}
-    assert contents == {15, 12}
-
-
-@pytest.mark.asyncio
-async def test_async_agent_tool_error_handling():
     @tool
     def divide_with_error(a: int, b: int) -> float:
-        """Divide with potential error."""
         if b == 0:
             raise ValueError("Cannot divide by zero")
         return a / b
 
-    # Mock client
-    mock_client = AsyncMock()
+    tools: list[ToolProtocol | AsyncToolProtocol]
+    if scenario == "async":
+        tools = [add_async, multiply_async]
+        calls = [("add_async", '{"a": 5, "b": 3}'), ("multiply_async", '{"x": 4, "y": 2}')]
+        expected = ["8", "8"]
+    elif scenario == "mixed":
+        tools = [add_async, subtract_sync]
+        calls = [("add_async", '{"a": 10, "b": 5}'), ("subtract_sync", '{"a": 20, "b": 8}')]
+        expected = ["15", "12"]
+    else:
+        tools = [divide_with_error]
+        calls = [("divide_with_error", '{"a": 10, "b": 0}')]
+        expected = ["Error: tool execution failed."]
 
-    def side_effect(*args, **kwargs):
-        if mock_client.chat.completions.create.call_count == 1:
-            result = Mock()
-            result.choices = [Mock()]
-            result.choices[0].finish_reason = "tool_calls"
-            result.choices[0].message.tool_calls = [
-                Mock(id="call_1", function=Mock(name="divide_with_error", arguments='{"a": 10, "b": 0}'))
+    requests: list[dict[str, Any]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        requests.append(body)
+        tool_turn = len(requests) == 1
+        message: dict[str, Any] = {"role": "assistant", "content": None if tool_turn else "Done"}
+        if tool_turn:
+            message["tool_calls"] = [
+                {"id": f"call_{index}", "type": "function", "function": {"name": name, "arguments": arguments}}
+                for index, (name, arguments) in enumerate(calls)
             ]
-            result.choices[0].message.tool_calls[0].function.name = "divide_with_error"
-            result.choices[0].message.tool_calls[0].function.arguments = '{"a": 10, "b": 0}'
-            return result
-        else:
-            result = Mock()
-            result.choices = [Mock()]
-            result.choices[0].finish_reason = "stop"
-            result.choices[0].message.content = "Error handled"
-            return result
+        return httpx.Response(
+            200,
+            json={
+                "id": "completion_1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-4",
+                "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if tool_turn else "stop"}],
+            },
+        )
 
-    mock_client.chat.completions.create.side_effect = side_effect
+    async with AsyncOpenAI(
+        api_key="test-key", http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    ) as client:
+        result = assert_type(
+            await AsyncAgent("gpt-4", client, tools).run([{"role": "user", "content": "Do some math"}]), AgentCompletion
+        )
 
-    # Create agent
-    agent = AsyncAgent(model="gpt-4", client=mock_client, tools=[divide_with_error])
-
-    # Test
-    messages = [cast(ChatCompletionUserMessageParam, {"role": "user", "content": "Divide by zero"})]
-    result = await agent.run(messages)
-
-    # Assertions
     assert result.choices[0].finish_reason == "stop"
-    assert mock_client.chat.completions.create.call_count == 2
+    assert result.choices[0].message.content == "Done"
+    assert len(requests) == 2
+    assert [message["content"] for message in requests[1]["messages"] if message["role"] == "tool"] == expected
+    assert result.tool_results == [
+        ToolResultEvent(f"call_{index}", name, "error" if scenario == "error" else "success", content)
+        for index, ((name, _), content) in enumerate(zip(calls, expected))
+    ]
 
-    # Check error was passed to model
-    calls = mock_client.chat.completions.create.call_args_list
-    final_messages = calls[1][1]["messages"]
-    tool_response = next(msg for msg in final_messages if msg.get("role") == "tool")
-    assert "Cannot divide by zero" in tool_response["content"]
 
-
-def test_async_agent_duplicate_tool_names():
+@pytest.mark.asyncio
+async def test_async_agent_duplicate_tool_names() -> None:
     @tool
     def duplicate_name(x: int) -> int:
         return x
@@ -206,21 +97,17 @@ def test_async_agent_duplicate_tool_names():
     def duplicate_name_2(y: int) -> int:
         return y * 2
 
-    # Manually set the second function to have the same name as the first
     duplicate_name_2.tool_schema["function"]["name"] = "duplicate_name"
-
-    mock_client = AsyncMock()
-
-    with pytest.raises(ValueError, match=r"Duplicate.*tool name"):
-        AsyncAgent(model="gpt-4", client=mock_client, tools=[duplicate_name, duplicate_name_2])
+    async with AsyncOpenAI(api_key="test-key") as client:
+        with pytest.raises(ValueError, match=r"Duplicate.*tool name"):
+            AsyncAgent(model="gpt-4", client=client, tools=[duplicate_name, duplicate_name_2])
 
 
-def test_async_agent_undecorated_tool():
+@pytest.mark.asyncio
+async def test_async_agent_undecorated_tool() -> None:
     def undecorated_tool(x: int) -> int:
         return x
 
-    mock_client = AsyncMock()
-
-    with pytest.raises(ValueError, match=r"not decorated.*@tool"):
-        # Intentionally testing error case with wrong type
-        AsyncAgent(model="gpt-4", client=mock_client, tools=[undecorated_tool])  # ty: ignore[invalid-argument-type]
+    async with AsyncOpenAI(api_key="test-key") as client:
+        with pytest.raises(ValueError, match=r"not decorated.*@tool"):
+            AsyncAgent(model="gpt-4", client=client, tools=[undecorated_tool])  # ty: ignore[invalid-argument-type]

@@ -6,6 +6,7 @@ from typing import (
     Any,
     Awaitable,
     Callable,
+    Literal,
     Union,
     cast,
     get_args,
@@ -56,6 +57,10 @@ def _type_to_json_schema(type_hint: Any) -> dict[str, Any]:
     """Convert Python type hints to JSON schema types."""
     if type_hint is Any:
         return {}
+    if get_origin(type_hint) is Literal:
+        values = get_args(type_hint)
+        if all(type(value) is str for value in values):
+            return {"type": "string", "enum": list(values)}
     if inspect.isclass(type_hint) and issubclass(type_hint, Enum):
         return _enum_type_to_json_schema(type_hint)
 
