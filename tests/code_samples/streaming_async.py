@@ -1,86 +1,70 @@
+"""Stream the reply and handle each swatch as soon as it's saved.
+
+The callback prints each SVG path as it arrives. A gallery could use
+that path to display the first swatch while the agent creates the second,
+without waiting for the model to finish describing the palette.
+"""
+
 import asyncio
-import logging
 import os
-from enum import Enum
+from pathlib import Path
+from typing import Literal
+from uuid import uuid4
 
-from openai import AsyncAzureOpenAI
-from openai.types.chat import ChatCompletionUserMessageParam
+from openai import AsyncOpenAI
 
-from zipcoil import AsyncAgent, tool
+from zipcoil import AsyncAgent, ToolResult, ToolResultEvent, tool
 
-logging.basicConfig(
-    level=logging.INFO,  # show INFO and above
-    format="%(asctime)s %(levelname)s: %(message)s",
-)
-
-# Initialize OpenAI client
-# client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-# or the Azure OpenAI client
-client = AsyncAzureOpenAI(
-    api_key=os.getenv("AZURE_OPENAI_API_KEY") or "",
-    azure_endpoint=os.getenv("AZURE_OPENAI_API_BASE") or "",
-    api_version=os.getenv("AZURE_OPENAI_API_VERSION") or "",
-)
+OUTPUT_DIR = Path("generated_swatches")
+COLORS = {"coral": "#ff7f50", "teal": "#008080", "violet": "#8a2be2"}
 
 
 @tool
-async def get_weather(city: str, unit: str = "celsius") -> str:
-    """Get the current weather for a city.
+async def create_swatch(color: Literal["coral", "teal", "violet"]) -> ToolResult:
+    """Create a local SVG image of a solid color swatch.
 
     Args:
-        city: The name of the city
-        unit: Temperature unit (celsius or fahrenheit)
+        color: The swatch color.
     """
-    return f"The weather in {city} is 22°{unit[0].upper()}"
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    path = (OUTPUT_DIR / f"{color}-{uuid4().hex}.svg").resolve()
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="160">'
+        f'<rect width="240" height="160" fill="{COLORS[color]}"/>'
+        "</svg>"
+    )
+    await asyncio.to_thread(path.write_text, svg, encoding="utf-8")
+    # The model only needs confirmation. The local file path stays with the app.
+    return ToolResult(content=f"Created a {color} swatch.", data={"image_path": str(path)})
 
 
-class MathOp(Enum):
-    ADD = 1
-    SUBTRACT = 2
-    MULTIPLY = 3
-    DIVIDE = 4
-
-
-@tool
-def calculate(x: float, y: float, operation: MathOp) -> float:
-    """Perform a mathematical calculation.
-
-    Args:
-        x: First number
-        y: Second number
-        operation: Operation to perform (add, subtract, multiply, divide)
-    """
-    if isinstance(operation, int):
-        try:
-            operation = MathOp(operation)
-        except ValueError as exc:
-            raise ValueError(f"Unsupported operation value: {operation}") from exc
-
-    operations = {
-        MathOp.ADD: x + y,
-        MathOp.SUBTRACT: x - y,
-        MathOp.MULTIPLY: x * y,
-        MathOp.DIVIDE: x / y if y != 0 else float("inf"),
-    }
-    return operations.get(operation, 0)
-
-
-agent = AsyncAgent(model="gpt-4o", client=client, tools=[get_weather, calculate])
-
+async def on_tool_result(event: ToolResultEvent) -> None:
+    if event.data is not None:
+        print(f"\nImage ready: {event.data['image_path']}", flush=True)
 
 
 async def main() -> None:
-    messages: list[ChatCompletionUserMessageParam] = [
-        {"role": "user", "content": "What's the weather in Paris? Also calculate 15 * 23."}
-    ]
-
-    stream = await agent.run(messages=messages, stream=True)
-    async for chunk in stream:
-        text = chunk.choices[0].delta.content
-        if text:
-            print(text, end="", flush=True)
-
-    print("\n")
+    async with AsyncOpenAI() as client:
+        agent = AsyncAgent(model=os.getenv("OPENAI_MODEL", "gpt-4o"), client=client, tools=[create_swatch])
+        stream = await agent.run(
+            [
+                {
+                    "role": "user",
+                    "content": "Make teal and violet swatches for a book cover and briefly describe the palette.",
+                }
+            ],
+            stream=True,
+            # AsyncAgent awaits the callback before starting the next tool call.
+            on_tool_result=on_tool_result,
+            # We only need each path once, so skip collecting events in stream.tool_results.
+            no_tool_results=True,
+        )
+        async for chunk in stream:
+            for choice in chunk.choices:
+                text = choice.delta.content
+                if text:
+                    print(text, end="", flush=True)
+        print()
 
 
 if __name__ == "__main__":

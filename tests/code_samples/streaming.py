@@ -1,80 +1,61 @@
-import logging
+"""Stream the model's answer, then use the numbers behind it.
+
+The end user can read the greenhouse summary as it arrives. Once the stream
+ends, the app can use the exact statistics in stream.tool_results to
+draw a chart, even if the model rounds the numbers or leaves some out.
+"""
+
 import os
-from enum import Enum
+from statistics import mean
 
-from openai import AzureOpenAI
-from openai.types.chat import ChatCompletionUserMessageParam
+from openai import OpenAI
 
-from zipcoil import Agent, tool
-
-logging.basicConfig(
-    level=logging.INFO,  # show INFO and above
-    format="%(asctime)s %(levelname)s: %(message)s",
-)
-
-# Initialize OpenAI client
-# client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-# or the Azure OpenAI client
-client = AzureOpenAI(
-    api_key=os.getenv("AZURE_OPENAI_API_KEY") or "",
-    azure_endpoint=os.getenv("AZURE_OPENAI_API_BASE") or "",
-    api_version=os.getenv("AZURE_OPENAI_API_VERSION") or "",
-)
+from zipcoil import Agent, ToolResult, tool
 
 
 @tool
-def get_weather(city: str, unit: str = "celsius") -> str:
-    """Get the current weather for a city.
+def analyze_readings(values: list[float]) -> ToolResult:
+    """Calculate summary statistics for a non-empty list of readings.
 
     Args:
-        city: The name of the city
-        unit: Temperature unit (celsius or fahrenheit)
+        values: Numeric readings to analyze.
     """
-    return f"The weather in {city} is 22°{unit[0].upper()}"
+    average = mean(values)
+    minimum = min(values)
+    maximum = max(values)
+    # The model gets a text summary. The app also gets the values as numbers.
+    return ToolResult(
+        content=f"{len(values)} readings: mean {average}, minimum {minimum}, maximum {maximum}.",
+        data={"sample_count": len(values), "mean": average, "minimum": minimum, "maximum": maximum},
+    )
 
 
-class MathOp(Enum):
-    ADD = 1
-    SUBTRACT = 2
-    MULTIPLY = 3
-    DIVIDE = 4
+def main() -> None:
+    with OpenAI() as client:
+        agent = Agent(model=os.getenv("OPENAI_MODEL", "gpt-4o"), client=client, tools=[analyze_readings])
+        stream = agent.run(
+            [
+                {
+                    "role": "user",
+                    "content": (
+                        "My greenhouse temperatures were 16, 21, 19, and 24 degrees. "
+                        "What's the average, and how wide is the range?"
+                    ),
+                }
+            ],
+            stream=True,
+        )
+        for chunk in stream:
+            for choice in chunk.choices:
+                text = choice.delta.content
+                if text:
+                    print(text, end="", flush=True)
+        print()
+
+        # Zipcoil collects results as you iterate. After the loop, every completed call is here.
+        for event in stream.tool_results:
+            print(f"{event.tool_name}: {event.status}, data={event.data}")
 
 
-@tool
-def calculate(x: float, y: float, operation: MathOp) -> float:
-    """Perform a mathematical calculation.
-
-    Args:
-        x: First number
-        y: Second number
-        operation: Operation to perform (add, subtract, multiply, divide)
-    """
-    if isinstance(operation, int):
-        try:
-            operation = MathOp(operation)
-        except ValueError as exc:
-            raise ValueError(f"Unsupported operation value: {operation}") from exc
-
-    operations = {
-        MathOp.ADD: x + y,
-        MathOp.SUBTRACT: x - y,
-        MathOp.MULTIPLY: x * y,
-        MathOp.DIVIDE: x / y if y != 0 else float("inf"),
-    }
-    return operations.get(operation, 0)
-
-
-agent = Agent(model="gpt-4o", client=client, tools=[get_weather, calculate])
-
-messages: list[ChatCompletionUserMessageParam] = [
-    {"role": "user", "content": "What's the weather in Paris? Also calculate 15 * 23."}
-]
-
-
-stream = agent.run(messages=messages, stream=True)
-for chunk in stream:
-    text = chunk.choices[0].delta.content
-    if text:
-        print(text, end="", flush=True)
-
-print("\n")
+if __name__ == "__main__":
+    main()
