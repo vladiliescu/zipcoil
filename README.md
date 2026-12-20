@@ -580,6 +580,8 @@ the run stops and the exception reaches the caller. The tool has already run.
 
 ## Contributing
 
+Development requires Python 3.11.5+ for Soup Sieve. Zipcoil's runtime requirement remains Python 3.11+.
+
 ```bash
 # Install development dependencies
 uv sync --group dev
