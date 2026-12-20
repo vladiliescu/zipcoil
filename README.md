@@ -130,7 +130,6 @@ the original records.
 
 ### B. React to tool results immediately
 
-asyncio.run(main())
 In an interactive app, you might want to show the first image while the
 agent is still working on the second. Pass a callback to `on_tool_result`.
 Zipcoil calls it after each tool finishes, before the next tool or model request.
@@ -203,59 +202,48 @@ stop early, you'll see only the calls that have finished so far.
 
 ## Async
 
-Use `AsyncAgent` with `AsyncOpenAI`. You can reuse the synchronous `create_task`
-tool above and pass either a sync or an async callback.
+Use `AsyncAgent` with `AsyncOpenAI` to run your agent asynchronously.
+
+You can mix synchronous and asynchronous tools in the same agent. The
+[`create_task` function from earlier](#a-process-tool-results-after-execution)
+works as-is, without having to rewrite it as `async def`.
+
+The same applies to callbacks. In the example below, you can define `show_progress` with either
+`def` or `async def`.
 
 ```python
 import asyncio
 
 from openai import AsyncOpenAI
-from zipcoil import AsyncAgent, ToolResult, ToolResultEvent, tool
+from zipcoil import AsyncAgent, ToolResultEvent
 
 
-@tool
-async def create_image(prompt: str) -> ToolResult:
-    # Supply the URL after your application creates and stores the image.
-    return ToolResult(content="Created image.", data={"image_url": "/images/generated-1"})
-
-
-events: list[ToolResultEvent] = []
-
-
-async def on_tool_result(event: ToolResultEvent) -> None:
-    events.append(event)
+def show_progress(event: ToolResultEvent) -> None:
+    print(event.tool_name, event.status)
 
 
 async def main() -> None:
     async with AsyncOpenAI() as client:
-        agent = AsyncAgent(model="gpt-4o", client=client, tools=[create_image])
-        await agent.run(
-            [{"role": "user", "content": "Create a sample image."}],
-            on_tool_result=on_tool_result,
-        )
+        agent = AsyncAgent(model="gpt-4o", client=client, tools=[create_task])
+        messages = [{"role": "user", "content": "Create a task to review the release notes."}]
+        result = await agent.run(messages, on_tool_result=show_progress)
+        print(result.choices[0].message.content)
 
 
 asyncio.run(main())
 ```
 
-`AsyncAgent.run` awaits one event per tool call, in tool-call order. Each event
-contains `tool_call_id`, `tool_name`, `status` (`"success"` or `"error"`), the
-exact model-facing `content`, and `data` on structured success (`None` otherwise).
-Discarded metadata is also delivered as `None`, without changing the success status.
-Validated metadata is deep-copied immediately before delivery to a registered
-callback. Later tool mutations cannot change earlier events, and callback mutations
-cannot change tool state. No metadata copy is made without a callback.
-The callback is per run and works with `stream=True` too: it is awaited before
-the next model response, while the stream still yields only `ChatCompletionChunk`
-objects. An observer exception stops the run and reaches the caller. `Agent`
-also sends only `ToolResult.content` to the model, without an observer.
-String `Literal` parameters become JSON Schema string enums. Nullable parameters
-such as `int | None` accept `null`; strict schemas still require those properties
-even when the Python function supplies defaults.
+For streaming, use `stream = await agent.run(messages, stream=True)`, then
+`async for chunk in stream`. Read `stream.tool_results` the same way as in sync code.
+
+`AsyncAgent` awaits async tools and callbacks. Synchronous ones run inline,
+so blocking I/O in them will block the event loop.
 
 ## Azure OpenAI
 
-Set `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION`, and `AZURE_OPENAI_DEPLOYMENT` in your environment. Using `add` and `messages` from the synchronous [quickstart](#quick-start):
+Set `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION`,
+and `AZURE_OPENAI_DEPLOYMENT` in your environment. Reusing `add` and `messages`
+from [Quick Start](#quick-start):
 
 ```python
 import os
@@ -273,9 +261,28 @@ result = agent.run(messages)
 print(result.choices[0].message.content)
 ```
 
-Pass your **deployment name** as `model`; it can differ from the underlying model name. Zipcoil leaves authentication, endpoints, and API-version configuration to the SDK client.
+Pass your **deployment name** as `model`. It can, of course, differ from the underlying model
+name. The SDK client handles authentication, endpoints, and API versions.
 
 For async Azure usage, pass an `AsyncAzureOpenAI` client to `AsyncAgent` with the same configuration.
+
+## Examples
+
+These scripts make Chat Completions requests using `OPENAI_API_KEY`. For Azure, use the [Azure client and deployment name](#azure-openai).
+
+Try the task example from the repository root.
+
+```bash
+uv run tests/code_samples/tool_results.py
+```
+
+| Example | What you'll see |
+| --- | --- |
+| [simple.py](tests/code_samples/simple.py) | Define weather and calculator tools with `str`, `Literal`, `float`, and `Enum` parameters. |
+| [simple_async.py](tests/code_samples/simple_async.py) | Combine an async file read with a synchronous word count. |
+| [tool_results.py](tests/code_samples/tool_results.py) | Look up each task by its ID in `result.tool_results`, even when the model replies with a single confirmation. |
+| [streaming.py](tests/code_samples/streaming.py) | Stream a greenhouse summary, then read the exact statistics from `stream.tool_results` without parsing the reply. |
+| [streaming_async.py](tests/code_samples/streaming_async.py) | Use `on_tool_result` to print each SVG path as soon as the swatch is saved in `generated_swatches/`. Skip collection with `no_tool_results=True`. |
 
 ## Advanced Usage
 
@@ -288,7 +295,8 @@ Strict mode constrains the model's arguments to the generated schema. For exampl
 an `int` parameter must receive a JSON integer. With `strict=False`, OpenAI still
 receives the schema and tries to follow it, but may supply a wrong type or omit an
 argument. Zipcoil checks input annotations for strict-mode compatibility when
-the function is decorated. It does not validate the values passed when a tool runs.
+the function is decorated. It checks that tool arguments form a valid JSON
+object, but doesn't enforce Python type annotations at runtime.
 
 #### Dictionaries
 
@@ -300,7 +308,7 @@ OpenAI's strict mode requires object schemas to declare every permitted key and
 forbid additional keys. Forbidding additional keys without declaring any would
 allow only an empty dictionary, which would not describe this function correctly.
 
-Use non-strict mode for dictionary inputs:
+Use non-strict mode for dictionary inputs.
 
 ```python
 @tool(strict=False)
