@@ -4,18 +4,7 @@
 It makes it easy for you to turn Python functions into tools and let Zipcoil run the tool-calling loop.
 You get **the model's answer and the results of each tool call**.
 
-```python
-result = agent.run(messages)
-
-print(result.choices[0].message.content)
-
-for event in result.tool_results:
-    print(event.tool_name, event.status, event.data)
-```
-
 [Quick Start](#quick-start) · [Tool results](#structured-tool-results) · [Streaming](#streaming-output) · [Async](#async) · [Azure OpenAI](#azure-openai) · [Examples](#examples) · [API reference](#api-reference)
-
-## Why Zipcoil?
 
 ## Why Zipcoil?
 
@@ -26,13 +15,13 @@ Building AI agents that can use tools typically involves
 - Managing multiple rounds of tool calls and model responses ☹️
 - Dealing with malformed arguments, exceptions, and other edge cases 😣
 
-Zipcoil takes care of that boilerplate:
+Zipcoil takes care of that boilerplate.
 
-- Define tools in Python. Decorate ordinary Python functions with `@tool`. Zipcoil builds the schema from type hints (#type-support) and docstrings.
-- Let the agent handle the loop. Zipcoil executes the requested tools, handles errors, and sends results back to the model until it has an answer.
-- Use the results in your app. React as each tool finishes, inspect the results after the run, or do both.
+- **Define tools in Python.** Decorate ordinary Python functions with `@tool`. Zipcoil builds the schema from [type hints](#type-support) and docstrings.
+- **Let the agent handle the loop.** Zipcoil executes the requested tools, handles errors, and sends results back to the model until it has an answer.
+- **Use the results in your app.** React as each tool finishes, inspect the results after the run, or do both.
 
-Your application often needs more than the model's final answer. A tool that generates an image, creates a database record, or searches a document can return a short summary to the model while giving your application direct access to the image URL, record ID, or source references. That's what structured tool results (#structured-tool-results) are for.
+Your application often needs more than the model's final answer. A tool that generates an image, creates a database record, or searches a document can return a short summary to the model while giving your application direct access to the image URL, record ID, or source references. That's what [structured tool results](#structured-tool-results) are for.
 
 Zipcoil works with the Chat Completions API on OpenAI and Azure OpenAI, with sync and async clients. Your application owns conversation storage and workflow orchestration. The Responses API isn't supported yet.
 
@@ -65,12 +54,20 @@ def add(a: int, b: int) -> int:
 
 
 agent = Agent(model="gpt-4o", client=OpenAI(), tools=[add])
-messages = [{"role": "user", "content": "What is 17 + 25?"}]
+messages = [{"role": "user", "content": "What's 17 + 25?"}]
 result = agent.run(messages)
+
 print(result.choices[0].message.content)
 ```
 
-The decorator builds the tool schema from type hints and the docstring. The agent calls the function when requested by the model and sends the result back, repeating until the model finishes or the iteration limit is reached.
+If the model requests `add(17, 25)`, Zipcoil runs the function and sends
+`"42"` back to the model. `agent.run()` returns the model's final response.
+
+You can inspect the generated schema with `add.tool_schema`. In the
+[weather and calculator example](tests/code_samples/simple.py),
+`Literal["celsius", "fahrenheit"]` gives the model two choices for the unit.
+The calculator's `MathOp` enum gives it four integer choices. When the model
+sends `3`, the tool uses `MathOp(operation)` to get `MathOp.MULTIPLY`.
 
 [Async](#async) · [Azure OpenAI](#azure-openai) · [Streaming](#streaming-output)
 
