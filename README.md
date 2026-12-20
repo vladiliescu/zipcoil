@@ -317,18 +317,17 @@ def total(values: dict[str, int]) -> int:
     return sum(values.values())
 ```
 
-In this example, Zipcoil exposes `values` as an object accepting any string key, with integer
-values. Dictionary values can also have supported list, union, or dictionary
-annotations; Zipcoil exposes them recursively. JSON object keys are always
+Here, Zipcoil describes `values` as an object with string keys and integer values.
+Dictionary values can also have supported list, union, or dictionary
+annotations. Zipcoil exposes them recursively. JSON object keys are always
 strings, so use string keys in your dictionary annotations. Zipcoil does not
 convert keys into other Python types.
 
 #### Lists
 
-`list[int]` describes each element as an integer and works in strict mode. A bare
-`list` specifies no element type: it might contain `[2, "hello", None]`, or nested
-lists and dictionaries. Its schema allows any JSON value as an element, which
-requires non-strict mode:
+`list[int]` describes each element as an integer and works in strict mode.
+A bare `list` can contain any JSON value, including nested lists and
+dictionaries, so it requires non-strict mode via `@tool(strict=False)`.
 
 ```python
 @tool(strict=False)
@@ -342,9 +341,9 @@ If you know the possible element types, use an annotation such as
 
 #### Any
 
-`Any` allows any JSON value: a number, string, boolean, null, list, or object.
+`Any` accepts every JSON value, including `null`, lists, and objects.
 Zipcoil describes it with an empty schema, `{}`, which places no restrictions on
-the value. This requires non-strict mode:
+the value. This requires non-strict mode as well.
 
 ```python
 from typing import Any
@@ -369,7 +368,7 @@ or list, or have an `Any` return annotation, regardless of its strict setting.
 
 ### Complex Type Support
 
-Zipcoil supports various Python types including enums, string literals, optionals, and unions:
+You can combine enums, optional values, lists, and dictionaries in one tool.
 
 ```python
 from enum import Enum
@@ -381,14 +380,14 @@ class Priority(Enum):
     HIGH = 3
 
 @tool(strict=False)
-def create_task(
+def describe_task(
     title: str,
     description: Optional[str],
     priority: Priority,
     tags: List[str],
     metadata: Dict[str, str]
 ) -> str:
-    """Create a new task.
+    """Describe a task.
 
     Args:
         title: Task title
@@ -397,10 +396,10 @@ def create_task(
         tags: List of tags for the task
         metadata: Additional metadata as key-value pairs
     """
-    return f"Created task '{title}' with priority {Priority(priority).name}"
+    return f"Task '{title}' has priority {Priority(priority).name}"
 ```
 
-This example uses `strict=False` because `metadata` is a dictionary. Enum arguments
+The `metadata` dictionary requires `strict=False`. Enum arguments
 arrive as their JSON values, so `Priority(priority)` converts the value to an enum.
 
 ### Error Handling
