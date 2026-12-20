@@ -2,4 +2,4 @@ default:
     @just --list
 
 check:
-    uvx ruff check . && uvx ty check .
+    uv run ruff check . && uv run ty check .
