@@ -86,14 +86,21 @@ Here are a few examples of how you might use `content` and `data` in your own to
 
 A plain dictionary goes to the model as text, including all its fields.
 
-Zipcoil supports two consumption scenarios
+Zipcoil creates a [`ToolResultEvent`](#toolresult-and-toolresultevent) for
+each tool call. It records which tool ran, whether the call succeeded or
+failed, the text sent to the model, and any `data` returned for your app.
+
+You can inspect events after the run, handle them as each call finishes,
+or do both.
+
+That being said, Zipcoil supports two consumption scenarios.
 
 ### A. Process tool results after execution
 
 Suppose a user asks your to-do app to add two tasks. The model can confirm
 both in one reply, but your app needs each task's ID to build a link to it.
 
-By default, Zipcoil adds one event per tool call to `result.tool_results`.
+By default, Zipcoil collects these events in `result.tool_results`.
 Each call to `create_task` puts the task's ID and title in `event.data`.
 
 ```python
@@ -168,9 +175,9 @@ callback and later use `result.tool_results` to save the gallery.
 
 ### Controlling memory retention
 
-The completion or stream keeps the results of every tool call in memory.
-For long runs or large payloads, use `no_tool_results=True` to skip collection.
-The callback still runs and `.tool_results` stays empty.
+By default, the `tool_results` list keeps the results of every tool call in
+memory. For long runs or large payloads, pass `no_tool_results=True` to
+keep the list empty. Your callback still receives each event.
 
 ```python
 result = agent.run(image_messages, on_tool_result=on_result, no_tool_results=True)
@@ -282,7 +289,7 @@ uv run tests/code_samples/tool_results.py
 | [simple_async.py](tests/code_samples/simple_async.py) | Combine an async file read with a synchronous word count. |
 | [tool_results.py](tests/code_samples/tool_results.py) | Look up each task by its ID in `result.tool_results`, even when the model replies with a single confirmation. |
 | [streaming.py](tests/code_samples/streaming.py) | Stream a greenhouse summary, then read the exact statistics from `stream.tool_results` without parsing the reply. |
-| [streaming_async.py](tests/code_samples/streaming_async.py) | Use `on_tool_result` to print each SVG path as soon as the swatch is saved in `generated_swatches/`. Skip collection with `no_tool_results=True`. |
+| [streaming_async.py](tests/code_samples/streaming_async.py) | Use `on_tool_result` to print each SVG path as soon as the swatch is saved in `generated_swatches/`. Set `no_tool_results=True` to keep `stream.tool_results` empty. |
 
 ## Advanced Usage
 
@@ -404,7 +411,9 @@ arrive as their JSON values, so `Priority(priority)` converts the value to an en
 
 ### Error Handling
 
-Zipcoil automatically handles tool execution errors:
+If a tool raises an exception, Zipcoil sends a generic error message to the
+model and creates a [`ToolResultEvent`](#toolresult-and-toolresultevent) with
+`status="error"`. The same applies to malformed arguments and unknown tools.
 
 ```python
 @tool
@@ -418,42 +427,28 @@ def divide_numbers(a: float, b: float) -> float:
     if b == 0:
         raise ValueError("Cannot divide by zero")
     return a / b
-
-# The agent sends a safe error message without the exception text.
 ```
+
+For a zero denominator, the event's `content` is `"Error: tool execution failed."`.
+The original exception text is kept out of the conversation. You can inspect
+errors alongside successes in `tool_results` or handle them in `on_tool_result`.
 
 ### Custom Agent Configuration
 
-You can pass additional parameters to the underlying OpenAI API:
+Pass model options alongside Zipcoil's iteration limit.
 
 ```python
 result = agent.run(
     messages=messages,
     temperature=0.7,
     max_completion_tokens=1000,
-    max_iterations=5  # Limit tool calling iterations
+    max_iterations=5,
 )
 ```
 
-### Streaming Output
-
-Set `stream=True` to get a chunk stream compatible with `chat.completions.create(stream=True)`.
-Zipcoil still handles tool calls between streamed model turns. Using the synchronous `agent` and `messages` from [Quick Start](#quick-start):
-
-```python
-stream = agent.run(messages=messages, stream=True)
-for chunk in stream:
-    delta = chunk.choices[0].delta.content
-    if delta:
-        print(delta, end="", flush=True)
-```
-
-For `AsyncAgent`, `await agent.run(..., stream=True)` and then `async for chunk in stream: ...`.
-
-
 ## Type Support
 
-Zipcoil automatically converts Python types to OpenAI's JSON schema:
+Zipcoil converts parameter type hints to JSON Schema when you decorate a tool.
 
 | Python Type | JSON Schema Type | Notes |
 |-------------|------------------|--------|
@@ -463,12 +458,17 @@ Zipcoil automatically converts Python types to OpenAI's JSON schema:
 | `bool` | `boolean` | |
 | `list[T]` | `array` with `items` | Describes element type recursively |
 | `list` | `array` with unrestricted `items` | Requires `strict=False` |
-| `dict[str, T]` | `object` with typed `additionalProperties` | Requires `strict=False`; describes values recursively |
+| `dict[str, T]` | `object` with typed `additionalProperties` | Requires `strict=False` and describes values recursively |
 | `dict` | `object` with unrestricted `additionalProperties` | Requires `strict=False` |
 | `Any` | Empty schema (`{}`), allowing any JSON value | Requires `strict=False` |
 | `Optional[T]`, `T \| None` | `anyOf` for T and `null` | Also allows null for nullable enums |
 | `Union[T, U]`, `T \| U` | `anyOf` | Describes each alternative recursively |
 | `Enum` | Primitive type with `enum` | Extracts enum values |
+| `Literal["small", "large"]` | `string` with `enum` | All literal values must be strings |
+
+Nullable parameters such as `int | None` accept JSON `null`. Zipcoil lists
+annotated parameters as required in the schema even when the Python function
+provides a default.
 
 ## API Reference
 
@@ -479,13 +479,14 @@ Use `@tool`, `@tool()`, or `@tool(strict=True)` for strict mode. Use
 asynchronous functions. See [Strict Mode](#strict-mode) for the tradeoffs and
 dictionary/list examples.
 
-Converts a Python function into an OpenAI tool. The function should:
-- Have type hints for all parameters
-- Have a docstring with Google-style Args section
-
-Example:
+Annotate each parameter. Zipcoil uses the first paragraph of the docstring
+as the tool description and the Google-style `Args` section for parameter
+descriptions.
 
 ```python
+from zipcoil import tool
+
+
 @tool
 def get_weather(city: str, unit: str = "celsius") -> str:
     """Get the current weather for a city.
@@ -497,53 +498,87 @@ def get_weather(city: str, unit: str = "celsius") -> str:
     return f"The weather in {city} is 22°{unit[0].upper()}"
 ```
 
-### `Agent` and `AsyncAgent` Classes
+### `Agent` and `AsyncAgent`
 
-```python
-Agent(
-    model: Uniont[str, ChatModel],
-    client: OpenAI,
-    tools: Iterable[ToolProtocol]
-)
+The agent is Zipcoil's main abstraction for the tool-calling loop. To create
+one, pass a model name (`model`), an OpenAI or Azure OpenAI client (`client`),
+and an iterable of functions decorated with `@tool` (`tools`).
 
-AsyncAgent(
-    model: Union[str, ChatModel],
-    client: AsyncOpenAI,
-    tools: Iterable[Union[ToolProtocol, AsyncToolProtocol]]
-)
-```
+Use the same `@tool` decorator for synchronous and asynchronous functions.
+`Agent` accepts only synchronous tools and raises `ValueError` if you pass
+an async tool when creating it. `AsyncAgent` accepts both, running sync tools
+directly and awaiting async tools.
 
-The main abstraction of the agentic event loop. It will take in a model name (more on this below), an OpenAI or AzureOpenAI client, and a list of tools decorated with the `@tool` decorator.
+When you call `client.chat.completions.create()` directly, you specify the
+model with each request. Zipcoil lets you set `model` once when you create
+the agent, as opposed to standard OpenAI usage, to avoid having to specify it every time you call `run`.
 
-While `Agent` will accept only sync tools and will reject async ones, `AsyncAgent` will accept both sync and async tools and will `await` async tools. Use `@tool` for both sync and async functions.
+| Agent | Client | Tools | `on_tool_result` callback |
+| --- | --- | --- | --- |
+| `Agent` | `OpenAI` or `AzureOpenAI` | Sync | Sync |
+| `AsyncAgent` | `AsyncOpenAI` or `AsyncAzureOpenAI` | Sync or async | Sync or async |
 
-Note: As opposed to standard OpenAI usage, Zipcoil associates the model with an agent to avoid having to specify it every time you call `run`.
+### `Agent.run()` and `AsyncAgent.run()`
 
-#### `Agent.run()`
+Pass the conversation as `messages`. The agent calls the model, executes any
+requested tools in order, and sends their results back until the model finishes.
+Use `await` with `AsyncAgent.run()` in both modes. Callbacks and collected
+results belong to a single run.
 
-Runs the agentic loop, calling all tools as needed and iterating until the underlying model doesn't need to call any tools anymore, until it's ready to return a ChatCompletion.
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `stream` | `False` | Return an iterator or async iterator of chunks when enabled. |
+| `on_tool_result` | `None` | Invoke a callback with one `ToolResultEvent` per completed call, including errors. |
+| `no_tool_results` | `False` | Set to `True` to keep the `tool_results` list empty. Callbacks still run. |
+| `max_iterations` | `10` | Limit model requests per run. Exhausting the limit raises `RuntimeError`. |
 
-**Parameters:**
-- `max_iterations`: Maximum number of tool calling iterations (default: 10)
-- `stream`: When `True`, `run()` returns streamed `ChatCompletionChunk` objects (default: `False`)
-- `on_tool_result`: Optional per-run async observer for `AsyncAgent.run` tool results
-- All other parameters are passed through to OpenAI's chat completion API
-- Return type:
-  - `stream=False`: OpenAI [ChatCompletion](https://platform.openai.com/docs/api-reference/chat/object)
-  - `stream=True`: chunk stream compatible with `chat.completions.create(stream=True)`
+Zipcoil forwards supported Chat Completions options such as `temperature` and
+`max_completion_tokens` to the SDK.
 
-## Error Handling
+| Return type | When | How to use it |
+| --- | --- | --- |
+| `AgentCompletion` | Either agent, `stream=False` | A [`ChatCompletion`](https://platform.openai.com/docs/api-reference/chat/object) subclass with `.choices`, `.usage`, and `.tool_results`. |
+| `AgentStream` | `Agent`, `stream=True` | Iterate with `for`. Call `close()` if you stop early. |
+| `AsyncAgentStream` | `AsyncAgent`, `stream=True` | Iterate with `async for`. Use `await stream.aclose()` if you stop early. |
 
-Zipcoil handles several types of errors gracefully:
+All three expose `tool_results: list[ToolResultEvent]` in call order across
+model turns. The list is empty if no tools ran or you passed `no_tool_results=True`.
+Completion dumps and `repr` omit the collected events.
 
-1. **Tool execution errors**: Caught and reported to the model without raw exception text
-2. **JSON parsing errors**: Invalid tool arguments are reported to the model
-3. **Missing tools**: Requests for non-existent tools return error messages
-4. **Iteration limits**: Prevents infinite loops with configurable max iterations
+### `ToolResult` and `ToolResultEvent`
+
+Return `ToolResult(content=..., data=...)` from a tool to supply application
+metadata. Zipcoil sends only `content` to the model.
+
+Tools that return plain values also produce events. Zipcoil uses the value's
+string representation as `content` and sets `data` to `None`.
+
+- `content` must be a non-empty string. Invalid content produces an error event.
+- `data` defaults to `None`. Supply a JSON object with string keys, JSON-compatible
+  nested values, and finite numbers. Zipcoil discards invalid metadata and logs
+  a warning identifying the tool and call. Valid content still counts as a success.
+
+| `ToolResultEvent` field | Value |
+| --- | --- |
+| `tool_call_id` | ID of the model's tool call. |
+| `tool_name` | Name of the requested tool. |
+| `status` | `"success"` or `"error"`. |
+| `content` | The exact text prepared for the model. |
+| `data` | Valid metadata from a successful `ToolResult`, otherwise `None`. |
+
+By default, Zipcoil adds each event to `result.tool_results` (or
+`stream.tool_results` when streaming) before calling your `on_tool_result`
+callback. With `no_tool_results=True`, the callback still runs, but the
+list stays empty.
+
+The saved event and the callback each get their own copy of `data`.
+For example, if your callback removes a key from `event.data`, the saved
+event and the tool's original dictionary still contain that key.
+
+`AsyncAgent` awaits async callbacks before continuing. If a callback raises,
+the run stops and the exception reaches the caller. The tool has already run.
 
 ## Contributing
-
-Development setup:
 
 ```bash
 # Install development dependencies
