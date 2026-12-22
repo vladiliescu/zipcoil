@@ -2,16 +2,38 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Callable, Coroutine
+from enum import Enum
 from functools import partial
-from typing import Any, cast
+from typing import Any, Dict, List, Literal, Optional, cast
 
 import httpx
 import pytest
 from openai import AsyncOpenAI, OpenAI
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
+from pydantic import TypeAdapter
 
 from zipcoil import Agent, AgentCompletion, AgentStream, AsyncAgent, AsyncAgentStream, ToolResult, ToolResultEvent, tool
 from zipcoil.types import JSONValue
+
+
+class _Color(Enum):
+    RED = "red"
+    BLUE = "blue"
+
+
+class _Priority(Enum):
+    LOW = 1
+    HIGH = 2
+
+
+class _Enabled(Enum):
+    YES = True
+    NO = False
+
+
+class _Score(Enum):
+    LOW = 1.0
+    HIGH = 2.5
 
 
 def _tool_call(call_id: str, name: str, arguments: str = "{}") -> dict[str, Any]:
@@ -68,6 +90,183 @@ def _transport(
         return _response(tool_turns[turn_index] if tool_turn else [], body.get("stream", False), tool_turn)
 
     return httpx.MockTransport(respond)
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value", "error"),
+    [
+        (int, "42", "an integer"),
+        (int, True, "an integer"),
+        (int, 42.0, "an integer"),
+        (float, 42, None),
+        (float, True, "a number"),
+        (str, 42, "a string"),
+        (bool, 1, "a boolean"),
+        (type(None), False, "expected null"),
+        (list[int], [1, True], "[1]; expected an integer"),
+        (list[int], {}, "a list"),
+        (dict[str, int], [], "an object"),
+        (dict[str, list[int]], {"private-user-key": ["private-value"]}, "[*][0]; expected an integer"),
+        (Dict[str, List[Optional[int]]], {"items": [None, 42]}, None),
+        (int | str, "42", None),
+        (int | str, False, "matching its schema"),
+        (int | None, "42", "an integer"),
+        (Any, {"items": [None, True, 1, "anything"]}, None),
+        (list, [1, "anything", None, {"items": True}], None),
+        (dict, {"anything": [None, 1]}, None),
+        (Literal["small", "large"], "small", None),
+        (Literal["small", "large"], "private-value", "an allowed value"),
+        (_Color, "red", None),
+        (_Color, "private-value", "an allowed value"),
+        (_Priority, 1, None),
+        (_Priority, True, "an integer"),
+        (_Priority, 3, "an allowed value"),
+        (_Enabled, True, None),
+        (_Enabled, 1, "a boolean"),
+        (_Score, 1, None),
+        (_Score, True, "a number"),
+        (list[dict[str, _Priority | None]], [{"priority": 1}, {"priority": None}], None),
+        (list[dict[str, _Priority | None]], [{"private-user-key": True}], "[0][*]; expected an integer"),
+    ],
+)
+def test_argument_validation_checks_types_without_converting_arguments(
+    annotation: Any, value: Any, error: str | None
+) -> None:
+    seen: list[Any] = []
+
+    @tool(strict=False, validate=True)
+    def echo(value: annotation) -> Any:
+        seen.append(value)
+        return "ok"
+
+    with OpenAI(api_key="test-key") as client:
+        result = Agent("gpt-4o", client, [echo])._call_tool("call_1", "echo", {"value": value})
+
+    if error is None:
+        assert result.status == "success"
+        assert seen[0] is value
+    else:
+        assert result.status == "error"
+        assert "parameter 'value'" in result.content
+        assert error in result.content
+        assert seen == []
+        assert "private-user-key" not in result.content
+        assert "private-value" not in result.content
+
+
+def test_other_invalid_parameters_do_not_hide_the_first_invalid_list_item() -> None:
+    @tool(validate=True)
+    def update(prices: list[int], quantity: int) -> str:
+        return "Updated"
+
+    with OpenAI(api_key="test-key") as client:
+        agent = Agent("gpt-4o", client, [update])
+        result = agent._call_tool("call_1", "update", {"prices": ["wrong"], "quantity": "wrong"})
+
+    assert result.status == "error"
+    assert result.content == "Error: invalid tool arguments for parameter 'prices'[0]; expected an integer."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("no_tool_results", [False, True])
+async def test_validation_errors_preserve_events_and_allow_model_corrections(
+    asynchronous: bool, stream: bool, no_tool_results: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    requests: list[dict[str, Any]] = []
+    events: list[ToolResultEvent] = []
+    executions: list[tuple[int, int]] = []
+
+    @tool(validate=True)
+    def add(a: int, b: int = 3) -> ToolResult:
+        executions.append((a, b))
+        if a == -1:
+            TypeAdapter(int).validate_python("private-exception")
+        return ToolResult(str(a + b), {"sum": a + b})
+
+    @tool(validate=True)
+    async def async_add(a: int, b: int = 3) -> ToolResult:
+        return add(a=a, b=b)
+
+    name = "async_add" if asynchronous else "add"
+    turns = [
+        [
+            _tool_call("bad", name, '{"a": "private-value"}'),
+            _tool_call("missing", name),
+            _tool_call("extra", name, '{"a": 1, "private-user-key": "private-value"}'),
+            _tool_call("ok", name, '{"a": 2}'),
+            _tool_call("failure", name, '{"a": -1}'),
+        ],
+        [_tool_call("corrected", name, '{"a": 42}')],
+    ]
+    transport = _transport([], requests, turns=turns)
+    with caplog.at_level(logging.INFO, logger="zipcoil.agent"):
+        if asynchronous:
+            async with AsyncOpenAI(api_key="test-key", http_client=httpx.AsyncClient(transport=transport)) as client:
+                agent = AsyncAgent("gpt-4o", client, [async_add])
+                result = await agent.run([], stream=stream, on_tool_result=events.append, no_tool_results=no_tool_results)
+                if isinstance(result, AsyncAgentStream):
+                    assert [chunk async for chunk in result]
+        else:
+            with OpenAI(api_key="test-key", http_client=httpx.Client(transport=transport)) as client:
+                agent = Agent("gpt-4o", client, [add])
+                result = agent.run([], stream=stream, on_tool_result=events.append, no_tool_results=no_tool_results)
+                if isinstance(result, AgentStream):
+                    assert list(result)
+
+    assert executions == [(2, 3), (-1, 3), (42, 3)]
+    assert events == [
+        ToolResultEvent("bad", name, "error", "Error: invalid tool arguments for parameter 'a'; expected an integer."),
+        ToolResultEvent("missing", name, "error", "Error: invalid tool arguments; required parameter 'a' is missing."),
+        ToolResultEvent(
+            "extra", name, "error", "Error: invalid tool arguments; unexpected parameter. Use only declared parameters."
+        ),
+        ToolResultEvent("ok", name, "success", "5", {"sum": 5}),
+        ToolResultEvent("failure", name, "error", "Error: tool execution failed."),
+        ToolResultEvent("corrected", name, "success", "45", {"sum": 45}),
+    ]
+    assert [m["content"] for m in requests[1]["messages"] if m["role"] == "tool"] == [e.content for e in events[:-1]]
+    assert result.tool_results == ([] if no_tool_results else events)
+    for secret in ("private-value", "private-user-key", "private-exception"):
+        assert secret not in caplog.text
+
+
+def test_validation_handles_python_defaults_and_pydantic_reserved_names() -> None:
+    default_values: list[int] = [1, 2]
+    seen: list[object] = []
+
+    @tool(validate=True)
+    def echo(_value: int, *, model_dump: list[int] = default_values, model_config: str = "ok") -> bytes:
+        seen.extend([_value, model_dump, model_config])
+        return b"outputs are not validated"
+
+    with OpenAI(api_key="test-key") as client:
+        agent = Agent("gpt-4o", client, [echo])
+        assert agent._call_tool("call_1", "echo", {"_value": 42}).status == "success"
+        assert agent._call_tool("call_2", "echo", {"_value": "42"}).status == "error"
+        assert agent._call_tool("call_3", "echo", {"_value": 42, "model_dump": None}).status == "error"
+    assert seen == [42, [1, 2], "ok"]
+    assert seen[1] is default_values
+
+
+def test_validation_is_opt_in_and_does_not_require_new_protocol_attributes() -> None:
+    @tool(validate=True)
+    def echo(value: int) -> Any:
+        return value
+
+    unvalidated = tool(echo, validate=False)
+
+    class ExternalTool:
+        tool_schema = echo.tool_schema
+
+        def __call__(self, **kwargs: Any) -> Any:
+            return kwargs["value"]
+
+    with OpenAI(api_key="test-key") as client:
+        for user_tool in (unvalidated, ExternalTool()):
+            agent = Agent("gpt-4o", client, [user_tool])
+            assert agent._call_tool("call_1", "echo", {"value": "unchanged"}).content == "unchanged"
 
 
 @pytest.mark.asyncio
@@ -851,9 +1050,7 @@ async def test_tool_results_across_turns(
     if isinstance(result, AgentCompletion):
         assert "/images/" not in result.model_dump_json()
         assert "_tool_results" not in vars(result)
-        assert "/images/" not in (
-            json.dumps(result, default=vars) if hasattr(ChatCompletion, "model_fields") else result.model_dump_json()
-        )
+        assert "/images/" not in json.dumps(result, default=vars)
         assert "tool_results" not in result.model_dump()
         assert "/images/" not in repr(result)
 
@@ -920,9 +1117,7 @@ async def test_completion_preserves_sdk_fields_and_request_id(asynchronous: bool
     assert converted.usage is original.usage
     assert getattr(converted, "extra_field") is getattr(original, "extra_field")
     assert "_tool_results" not in vars(converted)
-    assert "/images/private" not in (
-        json.dumps(converted, default=vars) if hasattr(ChatCompletion, "model_fields") else converted.model_dump_json()
-    )
+    assert "/images/private" not in json.dumps(converted, default=vars)
 
 
 @pytest.mark.asyncio

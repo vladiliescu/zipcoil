@@ -944,6 +944,7 @@ source = { editable = "." }
 dependencies = [
     { name = "docstring-parser" },
     { name = "openai" },
+    { name = "pydantic" },
 ]
 
 [package.dev-dependencies]
@@ -968,6 +969,7 @@ dev = ">=3.11.5"
 requires-dist = [
     { name = "docstring-parser", specifier = ">=0.16" },
     { name = "openai", specifier = ">=1.95.1" },
+    { name = "pydantic", specifier = ">=2.8.2,<3" },
 ]
 
 [package.metadata.requires-dev]

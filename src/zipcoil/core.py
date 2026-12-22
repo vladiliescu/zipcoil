@@ -1,8 +1,10 @@
 import functools
 import inspect
+import math
 import types
 from enum import Enum
 from typing import (
+    Annotated,
     Any,
     Awaitable,
     Callable,
@@ -17,6 +19,7 @@ from typing import (
 
 from docstring_parser import DocstringStyle, ParseError, parse
 from openai.types.chat import ChatCompletionToolParam
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, create_model
 
 from zipcoil.types import AsyncToolProtocol, ToolDecoratorProtocol, ToolProtocol
 
@@ -26,6 +29,16 @@ _PRIMITIVE_JSON_TYPES: dict[type, str] = {
     float: "number",
     bool: "boolean",
     type(None): "null",
+}
+
+_EXPECTED_ARGUMENT_TYPES = {
+    "int_type": "an integer",
+    "float_type": "a number",
+    "bool_type": "a boolean",
+    "string_type": "a string",
+    "list_type": "a list",
+    "dict_type": "an object",
+    "none_required": "null",
 }
 
 
@@ -105,47 +118,134 @@ def _parse_docstring_args(docstring) -> dict:
     return {param.arg_name: param.description for param in parsed.params}
 
 
-@overload
-def tool(func: Callable[..., Awaitable[Any]], *, strict: bool = True) -> AsyncToolProtocol: ...
+def _enum_validation_type(annotation: type[Enum]) -> Any:
+    values = [member.value for member in annotation]
+    member_types = {type(value) for value in values}
+    if (
+        len(member_types) != 1
+        or type(values[0]) not in (str, int, float, bool)
+        or any(type(value) is float and not math.isfinite(value) for value in values)
+    ):
+        raise ValueError("Validation requires an enum with homogeneous JSON primitive values.")
+
+    def check_member(value: Any) -> Any:
+        if value not in values:
+            raise ValueError("Not a declared enum value.")
+        return value
+
+    # Strict primitive validation must precede membership: True is equal to 1 in Python.
+    primitive: Any = type(values[0])
+    return Annotated[primitive, AfterValidator(check_member)]
+
+
+def _argument_validation_type(annotation: Any) -> Any:
+    """Limit validation to the input types described by Zipcoil's schemas."""
+    origin, args = get_origin(annotation), get_args(annotation)
+    if annotation is Any or (inspect.isclass(annotation) and annotation in _PRIMITIVE_JSON_TYPES):
+        return annotation
+    if origin is Literal and all(type(value) is str for value in args):
+        return annotation
+    if inspect.isclass(annotation) and issubclass(annotation, Enum):
+        return _enum_validation_type(annotation)
+    if annotation is list or origin is list:
+        item_type: Any = _argument_validation_type(args[0]) if args else Any
+        return list[item_type]
+    if annotation is dict or origin is dict:
+        if args and args[0] is not str:
+            raise ValueError("Validation requires string dictionary keys.")
+        value_type: Any = _argument_validation_type(args[1]) if args else Any
+        return dict[str, value_type]
+    if origin in (Union, types.UnionType):
+        return Union[tuple(_argument_validation_type(arg) for arg in args)]
+    raise ValueError("Unsupported input annotation for @tool(validate=True).")
+
+
+def _create_argument_model(signature: inspect.Signature, type_hints: dict[str, Any]) -> type[BaseModel]:
+    fields: dict[str, Any] = {}
+    for index, (name, param) in enumerate(signature.parameters.items()):
+        if param.kind not in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+            raise ValueError("@tool(validate=True) requires named, keyword-callable parameters.")
+        if name not in type_hints:
+            raise ValueError(f"Parameter {name!r} requires an annotation for @tool(validate=True).")
+        annotation = _argument_validation_type(type_hints[name])
+        # Python applies defaults; Pydantic only needs to know whether the argument can be omitted.
+        default = ... if param.default is inspect.Parameter.empty else None
+        # Aliases allow Python parameter names that collide with Pydantic's own attributes.
+        fields[f"argument_{index}"] = (annotation, Field(default=default, alias=name))
+    return create_model("ToolArguments", __config__=ConfigDict(strict=True, extra="forbid"), **fields)
+
+
+def _validate_tool_arguments(user_tool: ToolProtocol | AsyncToolProtocol, args: dict[str, Any]) -> str | None:
+    model: type[BaseModel] | None = getattr(user_tool, "_zipcoil_argument_model", None)
+    if model is None:
+        return None
+    try:
+        model.model_validate(args)
+        return None
+    except ValidationError as error:
+        errors = error.errors(include_input=False, include_context=False, include_url=False)
+
+    # Only declared names and list indices are safe to echo back to the model.
+    kind, location = errors[0]["type"], errors[0]["loc"]
+    if not location or location[0] not in {field.alias for field in model.model_fields.values()}:
+        return "Error: invalid tool arguments; unexpected parameter. Use only declared parameters."
+    parameter, *parts = location
+    if kind == "missing":
+        return f"Error: invalid tool arguments; required parameter {parameter!r} is missing."
+    if parts and any(e["loc"] and e["loc"][0] == parameter for e in errors[1:]):
+        return f"Error: invalid tool arguments for parameter {parameter!r}; expected a value matching its schema."
+    path = "".join(f"[{part}]" if isinstance(part, int) else "[*]" for part in parts)
+    expected = _EXPECTED_ARGUMENT_TYPES.get(kind, "an allowed value")
+    return f"Error: invalid tool arguments for parameter {parameter!r}{path}; expected {expected}."
 
 
 @overload
-def tool(func: Callable[..., Any], *, strict: bool = True) -> ToolProtocol: ...
+def tool(
+    func: Callable[..., Awaitable[Any]], *, strict: bool = True, validate: bool = False
+) -> AsyncToolProtocol: ...
 
 
 @overload
-def tool(func: None = None, *, strict: bool = True) -> ToolDecoratorProtocol: ...
+def tool(func: Callable[..., Any], *, strict: bool = True, validate: bool = False) -> ToolProtocol: ...
+
+
+@overload
+def tool(func: None = None, *, strict: bool = True, validate: bool = False) -> ToolDecoratorProtocol: ...
 
 
 def tool(
-    func: Callable[..., Any] | None = None, *, strict: bool = True
+    func: Callable[..., Any] | None = None, *, strict: bool = True, validate: bool = False
 ) -> ToolProtocol | AsyncToolProtocol | ToolDecoratorProtocol:
     """
     Decorator that extracts function metadata and converts it to the OpenAI function-calling JSON schema format.
 
     Strict mode defaults to True. Any, dictionary, and bare-list inputs require
     @tool(strict=False), including inside lists and unions. Otherwise, decoration raises ValueError.
+    validate=True checks model-supplied arguments before execution, independently of strict mode.
+    Direct Python calls and tool outputs are not validated.
     """
     if func is None:
-        return functools.partial(tool, strict=strict)
+        return functools.partial(tool, strict=strict, validate=validate)
 
     if inspect.iscoroutinefunction(func):
 
         @functools.wraps(func)
-        async def async_wrapper(*args, **kwargs):
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
             return await func(*args, **kwargs)
 
         wrapper = async_wrapper
     else:
 
         @functools.wraps(func)
-        def sync_wrapper(*args, **kwargs):
+        def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
             return func(*args, **kwargs)
 
         wrapper = sync_wrapper
 
     sig = inspect.signature(func)
-    type_hints = get_type_hints(func)
+    type_hints = get_type_hints(func, include_extras=validate)
+    argument_model = _create_argument_model(sig, type_hints) if validate else None
+    setattr(wrapper, "_zipcoil_argument_model", argument_model)
 
     docstring = inspect.getdoc(func) or ""
     description = docstring.split("\n\n")[0].strip() if docstring else ""

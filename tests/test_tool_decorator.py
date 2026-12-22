@@ -1,8 +1,9 @@
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional, assert_type, cast
+from typing import Annotated, Any, Callable, Dict, List, Literal, Optional, assert_type, cast
 
 import pytest
 from dotenv import load_dotenv
+from pydantic import BaseModel, Field
 
 from zipcoil import ToolResult, tool
 from zipcoil.types import AsyncToolProtocol, ToolProtocol
@@ -32,8 +33,9 @@ class TestToolDecorator:
         assert properties["height"]["anyOf"] == [{"type": "integer"}, {"type": "null"}]
 
     @pytest.mark.parametrize("strict", [True, False])
-    def test_configured_sync_tool(self, strict: bool) -> None:
-        @tool(strict=strict)
+    @pytest.mark.parametrize("validate", [True, False])
+    def test_configured_sync_tool(self, strict: bool, validate: bool) -> None:
+        @tool(strict=strict, validate=validate)
         def total(values: list[int]) -> int:
             """Add the supplied values."""
             return sum(values)
@@ -44,8 +46,9 @@ class TestToolDecorator:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("strict", [True, False])
-    async def test_configured_async_tool(self, strict: bool) -> None:
-        @tool(strict=strict)
+    @pytest.mark.parametrize("validate", [True, False])
+    async def test_configured_async_tool(self, strict: bool, validate: bool) -> None:
+        @tool(strict=strict, validate=validate)
         async def total(values: list[int]) -> int:
             """Add the supplied values."""
             return sum(values)
@@ -53,6 +56,71 @@ class TestToolDecorator:
         assert_type(total, AsyncToolProtocol)
         assert await total(values=[2, 3]) == 5
         assert total.tool_schema["function"]["strict"] is strict
+
+    @pytest.mark.parametrize("strict", [True, False])
+    def test_validation_does_not_change_schema_or_direct_calls(self, strict: bool) -> None:
+        def echo(value: int = 42) -> int:
+            return value
+
+        original = tool(echo, strict=strict)
+        validated = tool(echo, strict=strict, validate=True)
+        assert_type(validated, ToolProtocol)
+        assert validated.tool_schema == original.tool_schema
+        assert validated(value="not-an-integer") == "not-an-integer"
+        assert validated() == 42
+
+    @pytest.mark.asyncio
+    async def test_async_validation_does_not_change_direct_calls(self) -> None:
+        @tool(validate=True)
+        async def echo(value: int = 42) -> int:
+            return value
+
+        assert await echo(value="not-an-integer") == "not-an-integer"
+        assert await echo() == 42
+
+    @pytest.mark.parametrize(
+        "annotation",
+        [
+            bytes,
+            complex,
+            tuple[int, ...],
+            set[str],
+            dict[int, str],
+            list[bytes],
+            Literal[1, 2],
+            Annotated[int, Field(gt=0)],
+            BaseModel,
+            Enum("Mixed", {"FIRST": 1, "SECOND": "second"}),
+            Enum("NonPrimitive", {"FIRST": (1, 2)}),
+            Enum("NonFinite", {"FIRST": float("inf")}),
+        ],
+    )
+    def test_validation_rejects_unsupported_annotations_only_when_enabled(self, annotation: Any) -> None:
+        def echo(value: annotation) -> Any:
+            return value
+
+        assert tool(echo, strict=False)(value="unchanged") == "unchanged"
+        with pytest.raises(ValueError):
+            tool(echo, strict=False, validate=True)
+
+    def test_validation_rejects_unsupported_signatures(self) -> None:
+        def unannotated(value) -> None:
+            pass
+
+        def positional_only(value: int, /) -> None:
+            pass
+
+        def variadic(*values: int) -> None:
+            pass
+
+        def keyword_variadic(**values: int) -> None:
+            pass
+
+        functions: list[Callable[..., Any]] = [unannotated, positional_only, variadic, keyword_variadic]
+        for function in functions:
+            tool(function, strict=False)
+            with pytest.raises(ValueError, match=r"@tool\(validate=True\)"):
+                tool(function, strict=False, validate=True)
 
     def test_parenthesized_decorator_defaults_to_strict(self) -> None:
         @tool()

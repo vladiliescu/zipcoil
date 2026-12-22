@@ -303,7 +303,8 @@ an `int` parameter must receive a JSON integer. With `strict=False`, OpenAI stil
 receives the schema and tries to follow it, but may supply a wrong type or omit an
 argument. Zipcoil checks input annotations for strict-mode compatibility when
 the function is decorated. It checks that tool arguments form a valid JSON
-object, but doesn't enforce Python type annotations at runtime.
+object, but doesn't enforce Python type annotations at runtime unless you opt in
+with `validate=True`.
 
 #### Dictionaries
 
@@ -373,6 +374,40 @@ own strict setting independently.
 These restrictions concern inputs from the model. A tool can return a dictionary
 or list, or have an `Any` return annotation, regardless of its strict setting.
 
+### Runtime Argument Validation
+
+Use `@tool(validate=True)` to reject invalid arguments before a tool writes data
+or performs another action. Validation is off by default and works independently
+of the provider's `strict` setting:
+
+```python
+@tool(strict=False, validate=True)
+def total(values: dict[str, int], multiplier: int = 1) -> int:
+    """Add the supplied values and multiply the total."""
+    return sum(values.values()) * multiplier
+```
+
+Zipcoil compiles a Pydantic argument model once, when the function is decorated.
+It rejects incorrect types, missing required parameters, and extra parameters
+before executing the function. Python defaults apply to omitted arguments.
+The schema sent to OpenAI is unchanged: annotated parameters are still listed
+as required, even when Python supplies defaults.
+
+Validation does not coerce arguments. `"42"` and `true` do not satisfy `int`;
+JSON integers are accepted for `float`. Lists, string-keyed dictionaries, unions,
+nullable values, string literals, and homogeneous primitive-valued enums are
+checked recursively. `Any` accepts any JSON value. Bare lists and dictionaries
+check only the container type. All three still require `strict=False`.
+
+The function receives the original parsed arguments, not Pydantic's converted
+values. Enums therefore still arrive as JSON primitives, not enum instances.
+Direct Python calls and tool outputs are not validated.
+
+With `validate=True`, every parameter must have a supported annotation and accept
+keyword arguments. Positional-only parameters, `*args`, `**kwargs`, non-string
+dictionary keys, mixed-type enums, and unsupported annotations (including
+Pydantic models and `Annotated` constraints) raise `ValueError` at decoration time.
+
 ### Complex Type Support
 
 You can combine enums, optional values, lists, and dictionaries in one tool.
@@ -433,6 +468,14 @@ For a zero denominator, the event's `content` is `"Error: tool execution failed.
 The original exception text is kept out of the conversation. You can inspect
 errors alongside successes in `tool_results` or handle them in `on_tool_result`.
 
+With `validate=True`, Zipcoil skips the invalid call and sends feedback such as
+`"Error: invalid tool arguments for parameter 'values'[*]; expected an integer."`
+The `[*]` hides dictionary keys. Feedback can include list indices but never
+raw input values or exception details. Other calls and callbacks still run,
+and the model can supply corrected arguments on its next turn, within
+`max_iterations`. A `ValidationError` raised inside the tool is still a generic
+execution failure.
+
 ### Custom Agent Configuration
 
 Pass model options alongside Zipcoil's iteration limit.
@@ -475,9 +518,15 @@ provides a default.
 ### `@tool` Decorator
 
 Use `@tool`, `@tool()`, or `@tool(strict=True)` for strict mode. Use
-`@tool(strict=False)` for non-strict mode. Both forms support synchronous and
-asynchronous functions. See [Strict Mode](#strict-mode) for the tradeoffs and
-dictionary/list examples.
+`@tool(strict=False)` for non-strict mode. Add `validate=True` to either mode for
+[runtime argument validation](#runtime-argument-validation). All forms support
+synchronous and asynchronous functions. See [Strict Mode](#strict-mode) for the
+tradeoffs and dictionary/list examples.
+
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `strict` | `True` | Set OpenAI's strict schema flag and check schema compatibility at decoration time. |
+| `validate` | `False` | Validate model-supplied arguments locally before tool execution. Does not change the schema or direct Python calls. |
 
 Annotate each parameter. Zipcoil uses the first paragraph of the docstring
 as the tool description and the Google-style `Args` section for parameter

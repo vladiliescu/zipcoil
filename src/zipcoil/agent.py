@@ -39,6 +39,7 @@ from openai.types.chat import (
     completion_create_params,
 )
 
+from zipcoil.core import _validate_tool_arguments
 from zipcoil.types import (
     AgentCompletion,
     AgentStream,
@@ -94,9 +95,14 @@ class BaseAgent(Generic[ClientT, ToolT]):
             self.tool_schemas.append(schema)
 
     # _call_tool components
-    def _prep_tool_call(self, name: str) -> Optional[ToolT]:
+    def _prep_tool_call(self, tool_call_id: str, name: str, args: dict[str, Any]) -> ToolT | ToolResultEvent:
         self.log.info("Calling tool `%s`", name)
-        return self.tool_map.get(name)
+        user_tool = self.tool_map.get(name)
+        if user_tool is None:
+            return self._tool_error(tool_call_id, name, "Error: unknown tool.")
+        if error := _validate_tool_arguments(user_tool, args):
+            return self._tool_error(tool_call_id, name, error)
+        return user_tool
 
     def _tool_error(self, tool_call_id: str, name: str, content: str) -> ToolResultEvent:
         self.log.info("Tool `%s` failed", name)
@@ -167,9 +173,9 @@ class Agent(BaseAgent[OpenAI, ToolProtocol]):
                 )
 
     def _call_tool(self, tool_call_id: str, name: str, args: dict[str, Any]) -> ToolResultEvent:
-        user_tool = self._prep_tool_call(name)
-        if user_tool is None:
-            return self._tool_error(tool_call_id, name, "Error: unknown tool.")
+        user_tool = self._prep_tool_call(tool_call_id, name, args)
+        if isinstance(user_tool, ToolResultEvent):
+            return user_tool
 
         try:
             result = user_tool(**args)
@@ -567,9 +573,9 @@ class AsyncAgent(BaseAgent[AsyncOpenAI, Union[ToolProtocol, AsyncToolProtocol]])
         super().__init__(model, client, tools)
 
     async def _call_tool(self, tool_call_id: str, name: str, args: dict[str, Any]) -> ToolResultEvent:
-        user_tool = self._prep_tool_call(name)
-        if user_tool is None:
-            return self._tool_error(tool_call_id, name, "Error: unknown tool.")
+        user_tool = self._prep_tool_call(tool_call_id, name, args)
+        if isinstance(user_tool, ToolResultEvent):
+            return user_tool
 
         try:
             if inspect.iscoroutinefunction(user_tool):

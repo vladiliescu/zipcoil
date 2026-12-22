@@ -2,7 +2,6 @@ from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal, Protocol, TypeAlias, Union, overload, runtime_checkable
 
-from openai._compat import get_model_fields
 from openai._models import add_request_id
 from openai.types.chat import ChatCompletion, ChatCompletionChunk, ChatCompletionToolParam
 from pydantic import PrivateAttr
@@ -37,15 +36,13 @@ class AgentCompletion(ChatCompletion):
 
     @classmethod
     def from_completion(cls, completion: ChatCompletion, tool_results: list[ToolResultEvent]) -> "AgentCompletion":
-        fields_set = (
-            completion.model_fields_set if hasattr(completion, "model_fields_set") else completion.__fields_set__
-        )
-        fields = get_model_fields(ChatCompletion)
+        fields_set = completion.model_fields_set
+        fields = ChatCompletion.model_fields
         values = {name: value for name, value in completion if name in fields_set or name not in fields}
         values.pop("_request_id", None)
-        values.pop("__exclude_fields__", None)
-        result = cls.construct(_fields_set=fields_set.copy(), **values)
-        if hasattr(result, "model_post_init") and getattr(result, "__pydantic_private__", None) is None:
+        result = cls.model_construct(_fields_set=fields_set.copy(), **values)
+        # The SDK's model_construct can skip initialization of private attributes.
+        if getattr(result, "__pydantic_private__", None) is None:
             result.model_post_init(None)
         result._tool_results = tool_results
         if hasattr(completion, "_request_id"):
