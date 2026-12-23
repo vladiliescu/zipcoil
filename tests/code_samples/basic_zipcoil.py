@@ -3,6 +3,7 @@
 import os
 
 from openai import OpenAI
+from openai.types.chat import ChatCompletionMessageParam
 
 from zipcoil import Agent, tool
 
@@ -23,9 +24,12 @@ def multiply(a: int, b: int) -> int:
 
 def run(client: OpenAI) -> None:
     model = os.getenv("OPENAI_MODEL", "gpt-4o")
+    messages: list[ChatCompletionMessageParam] = [{"role": "user", "content": PROMPT}]
+
     agent = Agent(model=model, client=client, tools=[get_weather, multiply])
-    result = agent.run([{"role": "user", "content": PROMPT}])
-    print(result.choices[0].message.content)
+    result = agent.run(messages=messages)
+    reply = result.choices[0].message
+    print(reply.content)
 
 
 if __name__ == "__main__":
