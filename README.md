@@ -18,7 +18,7 @@ Zipcoil allows you to:
 - **Let the agent handle the loop.** Zipcoil executes the requested tools, handles errors, and sends results back to the model until it has an answer.
 - **Use the results in your app.** React as each tool finishes, inspect the results after the run, or do both.
 
-For example, say you ask a to-do app to add two tasks, but one already exists. The model needs a result for each call. The app needs the ID of the new task. Here's how that works [with the OpenAI SDK][tasks-openai] (90 LOC) and [with Zipcoil][tasks-zipcoil] (47 LOC 😱).
+For example, take two functions, `get_weather` and `multiply`. Here's how you'd use them [with the OpenAI SDK][basic-openai] (60 LOC) and [with Zipcoil][basic-zipcoil] (33 LOC, half the size of the SDK implementation). The functions are identical apart from the `@tool` decorator. There are other examples [here][code-samples].
 
 Zipcoil builds tool schemas from your functions' [type hints](#type-support) and docstrings, runs the tools, and sends the results back to the model.
 
@@ -136,6 +136,12 @@ for event in result.tool_results:
 
 [tool_results.py](tests/code_samples/tool_results.py) uses the IDs to look up
 the original records.
+
+What if one of the tasks already exists? The model needs a result for each call,
+but the app only needs the ID of the new task. Here's how that works
+[with the OpenAI SDK][tasks-openai] (90 LOC) and [with Zipcoil][tasks-zipcoil] (47 LOC 😱).
+Both versions [validate arguments](#runtime-argument-validation) before creating
+a task and [stream the reply](#streaming-output).
 
 ### B. React to tool results immediately
 
@@ -279,22 +285,26 @@ For async Azure usage, pass an `AsyncAzureOpenAI` client to `AsyncAgent` with th
 
 These scripts make Chat Completions requests using `OPENAI_API_KEY`. For Azure, use the [Azure client and deployment name](#azure-openai).
 
-To compare the two versions of the to-do app, run these from the repository root:
+To compare the weather and calculator examples, run these from the repository root:
 
 ```bash
-uv run tests/code_samples/tasks_openai.py
-uv run tests/code_samples/tasks_zipcoil.py
+uv run tests/code_samples/basic_openai.py
+uv run tests/code_samples/basic_zipcoil.py
 ```
 
 | Example | What you'll see |
 | --- | --- |
-| [simple.py](tests/code_samples/simple.py) | Define weather and calculator tools with `str`, `Literal`, `float`, and `Enum` parameters. |
+| [basic_openai.py][basic-openai] and [basic_zipcoil.py][basic-zipcoil] | Get a sample temperature for Paris and multiply 15 by 23. |
+| [simple.py](tests/code_samples/simple.py) | Let the model choose the temperature unit with `Literal` and the calculator operation with an `Enum`. |
 | [simple_async.py](tests/code_samples/simple_async.py) | Combine an async file read with a synchronous word count. |
 | [tool_results.py](tests/code_samples/tool_results.py) | Look up each task by its ID in `result.tool_results`, even when the model replies with a single confirmation. |
 | [tasks_openai.py][tasks-openai] and [tasks_zipcoil.py][tasks-zipcoil] | Compare how both versions handle a duplicate task, stream the reply, and print a link to the new task. |
 | [streaming.py](tests/code_samples/streaming.py) | Stream a greenhouse summary, then read the exact statistics from `stream.tool_results` without parsing the reply. |
 | [streaming_async.py](tests/code_samples/streaming_async.py) | Use `on_tool_result` to print each SVG path as soon as the swatch is saved in `generated_swatches/`. Set `no_tool_results=True` to keep `stream.tool_results` empty. |
 
+[code-samples]: https://github.com/vladiliescu/zipcoil/blob/main/tests/code_samples
+[basic-openai]: https://github.com/vladiliescu/zipcoil/blob/main/tests/code_samples/basic_openai.py
+[basic-zipcoil]: https://github.com/vladiliescu/zipcoil/blob/main/tests/code_samples/basic_zipcoil.py
 [tasks-openai]: https://github.com/vladiliescu/zipcoil/blob/main/tests/code_samples/tasks_openai.py
 [tasks-zipcoil]: https://github.com/vladiliescu/zipcoil/blob/main/tests/code_samples/tasks_zipcoil.py
 

@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Literal, Optional, cast
 
 import httpx
 import pytest
-from code_samples import tasks_openai, tasks_zipcoil
+from code_samples import basic_openai, basic_zipcoil, tasks_openai, tasks_zipcoil
 from openai import AsyncOpenAI, OpenAI
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from pydantic import TypeAdapter
@@ -91,6 +91,25 @@ def _transport(
         return _response(tool_turns[turn_index] if tool_turn else [], body.get("stream", False), tool_turn)
 
     return httpx.MockTransport(respond)
+
+
+@pytest.mark.parametrize("run", [basic_openai.run, basic_zipcoil.run], ids=["openai", "zipcoil"])
+def test_basic_examples_send_both_results_back_to_the_model(
+    run: Callable[[OpenAI], None], capsys: pytest.CaptureFixture[str]
+) -> None:
+    requests: list[dict[str, Any]] = []
+    calls = [
+        _tool_call("weather", "get_weather", '{"city":"Paris"}'),
+        _tool_call("product", "multiply", '{"a":15,"b":23}'),
+    ]
+    with OpenAI(api_key="test-key", http_client=httpx.Client(transport=_transport(calls, requests))) as client:
+        run(client)
+
+    assert requests[1]["messages"][-2:] == [
+        {"role": "tool", "tool_call_id": "weather", "content": "It's 20 degrees Celsius in Paris."},
+        {"role": "tool", "tool_call_id": "product", "content": "345"},
+    ]
+    assert capsys.readouterr().out.strip() == "Done"
 
 
 @pytest.mark.parametrize("run", [tasks_openai.run, tasks_zipcoil.run], ids=["openai", "zipcoil"])
