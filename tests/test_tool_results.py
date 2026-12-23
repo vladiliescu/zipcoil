@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Literal, Optional, cast
 
 import httpx
 import pytest
+from code_samples import tasks_openai, tasks_zipcoil
 from openai import AsyncOpenAI, OpenAI
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from pydantic import TypeAdapter
@@ -90,6 +91,33 @@ def _transport(
         return _response(tool_turns[turn_index] if tool_turn else [], body.get("stream", False), tool_turn)
 
     return httpx.MockTransport(respond)
+
+
+@pytest.mark.parametrize("run", [tasks_openai.run, tasks_zipcoil.run], ids=["openai", "zipcoil"])
+def test_task_examples_keep_new_task_ids_out_of_the_conversation(
+    run: Callable[[OpenAI], None], capsys: pytest.CaptureFixture[str]
+) -> None:
+    requests: list[dict[str, Any]] = []
+    calls = [
+        _tool_call("duplicate", "create_task", '{"title":"Update changelog"}'),
+        _tool_call("invalid", "create_task", '{"title":42}'),
+        _tool_call("new", "create_task", '{"title":"Draft release notes"}'),
+    ]
+    with OpenAI(api_key="test-key", http_client=httpx.Client(transport=_transport(calls, requests))) as client:
+        run(client)
+
+    assert all(request["stream"] for request in requests)
+    results = [m for m in requests[1]["messages"] if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in results] == ["duplicate", "invalid", "new"]
+    assert results[0]["content"] == "Error: tool execution failed."
+    assert results[1]["content"].startswith("Error:")
+    assert results[2]["content"] == "Created task 'Draft release notes'."
+
+    reply, link = capsys.readouterr().out.splitlines()
+    assert reply == "Done"
+    assert link.startswith("Draft release notes: /tasks/")
+    task_id = link.split("/")[-1]
+    assert task_id and task_id not in json.dumps(requests)
 
 
 @pytest.mark.parametrize(

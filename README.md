@@ -6,19 +6,24 @@ Zipcoil is a lightweight Python library that handles the tool-calling loop for t
 
 ## Why Zipcoil?
 
-Pass in your existing OpenAI client and messages. You decide how to store
-conversations and where tool calling fits into your workflow. If you
-[stream replies](#streaming-output), your code still receives the OpenAI
-SDK's `ChatCompletionChunk` objects.
+Writing a tool-calling loop with the OpenAI SDK is fairly straightforward albeit a tad verbose.
+There's a bit more to it once you want to stream replies,
+[validate arguments](#runtime-argument-validation), and handle several
+tool calls in a single response.
+
+
+Zipcoil allows you to:
 
 - **Define tools in Python.** Decorate ordinary Python functions with `@tool`. Zipcoil builds the schema from [type hints](#type-support) and docstrings.
 - **Let the agent handle the loop.** Zipcoil executes the requested tools, handles errors, and sends results back to the model until it has an answer.
 - **Use the results in your app.** React as each tool finishes, inspect the results after the run, or do both.
 
-For example, a tool can tell the model "Your report is ready" and give
-your app the file path for a download button. With
-[structured tool results](#structured-tool-results), the path stays out
-of the conversation.
+For example, say you ask a to-do app to add two tasks, but one already exists. The model needs a result for each call. The app needs the ID of the new task. Here's how that works [with the OpenAI SDK][tasks-openai] (90 LOC) and [with Zipcoil][tasks-zipcoil] (47 LOC 😱).
+
+Zipcoil builds tool schemas from your functions' [type hints](#type-support) and docstrings, runs the tools, and sends the results back to the model.
+
+One of my design goals was allowing you to use your existing OpenAI clients and messages. You decide how to store conversations and where tool calling fits into your workflow. If you [stream replies](#streaming-output), your code still receives the OpenAI SDK's `ChatCompletionChunk` objects.
+
 
 Zipcoil works with the Chat Completions API on OpenAI and Azure OpenAI, with sync and async clients. The Responses API isn't supported yet.
 
@@ -274,10 +279,11 @@ For async Azure usage, pass an `AsyncAzureOpenAI` client to `AsyncAgent` with th
 
 These scripts make Chat Completions requests using `OPENAI_API_KEY`. For Azure, use the [Azure client and deployment name](#azure-openai).
 
-Try the task example from the repository root.
+To compare the two versions of the to-do app, run these from the repository root:
 
 ```bash
-uv run tests/code_samples/tool_results.py
+uv run tests/code_samples/tasks_openai.py
+uv run tests/code_samples/tasks_zipcoil.py
 ```
 
 | Example | What you'll see |
@@ -285,8 +291,12 @@ uv run tests/code_samples/tool_results.py
 | [simple.py](tests/code_samples/simple.py) | Define weather and calculator tools with `str`, `Literal`, `float`, and `Enum` parameters. |
 | [simple_async.py](tests/code_samples/simple_async.py) | Combine an async file read with a synchronous word count. |
 | [tool_results.py](tests/code_samples/tool_results.py) | Look up each task by its ID in `result.tool_results`, even when the model replies with a single confirmation. |
+| [tasks_openai.py][tasks-openai] and [tasks_zipcoil.py][tasks-zipcoil] | Compare how both versions handle a duplicate task, stream the reply, and print a link to the new task. |
 | [streaming.py](tests/code_samples/streaming.py) | Stream a greenhouse summary, then read the exact statistics from `stream.tool_results` without parsing the reply. |
 | [streaming_async.py](tests/code_samples/streaming_async.py) | Use `on_tool_result` to print each SVG path as soon as the swatch is saved in `generated_swatches/`. Set `no_tool_results=True` to keep `stream.tool_results` empty. |
+
+[tasks-openai]: https://github.com/vladiliescu/zipcoil/blob/main/tests/code_samples/tasks_openai.py
+[tasks-zipcoil]: https://github.com/vladiliescu/zipcoil/blob/main/tests/code_samples/tasks_zipcoil.py
 
 ## Advanced Usage
 
@@ -647,6 +657,7 @@ just check
 - Python 3.11+
 - OpenAI Python library (≥1.95.1)
 - docstring-parser (≥0.16)
+- Pydantic (≥2.8.2, <3)
 
 ## License
 
