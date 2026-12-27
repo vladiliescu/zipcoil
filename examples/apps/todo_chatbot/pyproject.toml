@@ -1,0 +1,11 @@
+[project]
+name = "zipcoil-todo-chatbot"
+version = "0.1.0"
+description = "A command-line to-do chatbot built with Zipcoil."
+requires-python = ">=3.11"
+dependencies = ["zipcoil>=1.0.0"]
+
+[tool.uv]
+exclude-newer = "7 days"
+# Let the example use new Zipcoil releases as soon as they're published.
+exclude-newer-package = { zipcoil = "0 days" }
