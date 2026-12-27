@@ -1,11 +1,15 @@
 # Releasing
 
-Zipcoil releases are published to PyPI by GitHub Actions when a GitHub Release is published.
+Publishing a GitHub Release for a `v*` tag triggers [the PyPI workflow](.github/workflows/publish.yml).
+It builds and checks the wheel and source distribution, then publishes both with
+[Trusted Publishing](https://docs.pypi.org/trusted-publishers/) and signed attestations.
 
 ## Prerequisites
 
 - You have push access to `vladiliescu/zipcoil`.
-- `PYPI_API_TOKEN` is configured in the GitHub repository secrets.
+- The GitHub environment `pypi` allows deployments only from tags matching `v*`.
+- [Zipcoil's trusted publisher on PyPI](https://pypi.org/manage/project/zipcoil/settings/publishing/)
+  specifies `vladiliescu/zipcoil`, workflow `publish.yml`, and environment `pypi`.
 - Your branch is up to date and CI is green.
 
 ## Steps
@@ -15,7 +19,9 @@ Zipcoil releases are published to PyPI by GitHub Actions when a GitHub Release i
 3. Wait for the test workflow to pass.
 4. Create and push a tag using the `vX.Y.Z` format.
 5. Publish a GitHub Release for that tag.
-6. Confirm that the `Publish to PyPI` workflow succeeds.
+6. Confirm that the `publish` job in `Publish to PyPI` succeeds.
+7. On [PyPI](https://pypi.org/project/zipcoil/), check both files for a publish attestation
+   from `vladiliescu/zipcoil` at the release commit.
 
 ## Example
 
@@ -33,5 +39,5 @@ Then publish the `v0.3.0` GitHub Release.
 ## Notes
 
 - The package version comes from `pyproject.toml`. Do not tag or publish without bumping it first.
-- Publishing the release triggers the PyPI upload workflow.
-- The workflow can also be started manually with `workflow_dispatch`, but it will publish whatever version exists in the selected ref.
+- A manual run (`workflow_dispatch`) on a branch only builds and checks the package.
+  A manual run on a `v*` tag also publishes to PyPI.
