@@ -18,7 +18,7 @@ Zipcoil allows you to:
 - **Let the agent handle the loop.** Zipcoil executes the requested tools, handles errors, and sends results back to the model until it has an answer.
 - **Use the results in your app.** React as each tool finishes, inspect the results after the run, or do both.
 
-For example, take two functions, `get_weather` and `multiply`. Here's how you'd use them [with the OpenAI SDK][basic-openai] (60 LOC) and [with Zipcoil][basic-zipcoil] (37 LOC). The functions are identical apart from the `@tool` decorator. There are other examples [here][code-samples].
+For example, take two functions, `get_weather` and `multiply`. Here's how you'd use them [with the OpenAI SDK][basic-openai] (60 LOC) and [with Zipcoil][basic-zipcoil] (37 LOC). The functions are identical apart from the `@tool` decorator.
 
 One of my design goals was allowing you to use your existing OpenAI clients and messages. You decide how to store conversations and where tool calling fits into your workflow. If you [stream replies](#streaming-output), your code still receives the OpenAI SDK's `ChatCompletionChunk` objects.
 
@@ -63,7 +63,7 @@ If the model requests `add(17, 25)`, Zipcoil runs the function and sends
 `"42"` back to the model. `agent.run()` returns the model's final response.
 
 You can inspect the generated schema with `add.tool_schema`. In the
-[weather and calculator example][simple],
+[weather and calculator example][typed-tools],
 `Literal["celsius", "fahrenheit"]` gives the model two choices for the unit.
 The calculator's `MathOp` enum gives it four integer choices. When the model
 sends `3`, the tool uses `MathOp(operation)` to get `MathOp.MULTIPLY`.
@@ -279,35 +279,26 @@ For async Azure usage, pass an `AsyncAzureOpenAI` client to `AsyncAgent` with th
 
 ## Examples
 
-These scripts make Chat Completions requests using `OPENAI_API_KEY`. For Azure, use the [Azure client and deployment name](#azure-openai).
+The [examples directory][examples] includes single-file scripts, comparisons with the
+OpenAI SDK and a [command-line chatbot][todo-chatbot] that manages a to-do list.
 
-To compare the weather and calculator examples, run these from the repository root:
+To compare the two weather and calculator examples, set `OPENAI_API_KEY` and run
+these commands from the repository root:
 
 ```bash
-uv run tests/code_samples/basic_openai.py
-uv run tests/code_samples/basic_zipcoil.py
+uv run examples/comparisons/basic_openai.py
+uv run examples/comparisons/basic_zipcoil.py
 ```
 
-| Example | What you'll see |
-| --- | --- |
-| [basic_openai.py][basic-openai] and [basic_zipcoil.py][basic-zipcoil] | Get a sample temperature for Paris and multiply 15 by 23. |
-| [simple.py][simple] | Let the model choose the temperature unit with `Literal` and the calculator operation with an `Enum`. |
-| [simple_async.py][simple-async] | Combine an async file read with a synchronous word count. |
-| [tool_results.py][tool-results] | Look up each task by its ID in `result.tool_results`, even when the model replies with a single confirmation. |
-| [tasks_openai.py][tasks-openai] and [tasks_zipcoil.py][tasks-zipcoil] | Compare how both versions handle a duplicate task, stream the reply, and print a link to the new task. |
-| [streaming.py][streaming] | Stream a greenhouse summary, then read the exact statistics from `stream.tool_results` without parsing the reply. |
-| [streaming_async.py][streaming-async] | Use `on_tool_result` to print each SVG path as soon as the swatch is saved in `generated_swatches/`. Set `no_tool_results=True` to keep `stream.tool_results` empty. |
-
-[code-samples]: https://github.com/vladiliescu/zipcoil/tree/main/tests/code_samples
-[basic-openai]: https://github.com/vladiliescu/zipcoil/blob/main/tests/code_samples/basic_openai.py
-[basic-zipcoil]: https://github.com/vladiliescu/zipcoil/blob/main/tests/code_samples/basic_zipcoil.py
-[simple]: https://github.com/vladiliescu/zipcoil/blob/main/tests/code_samples/simple.py
-[simple-async]: https://github.com/vladiliescu/zipcoil/blob/main/tests/code_samples/simple_async.py
-[tool-results]: https://github.com/vladiliescu/zipcoil/blob/main/tests/code_samples/tool_results.py
-[tasks-openai]: https://github.com/vladiliescu/zipcoil/blob/main/tests/code_samples/tasks_openai.py
-[tasks-zipcoil]: https://github.com/vladiliescu/zipcoil/blob/main/tests/code_samples/tasks_zipcoil.py
-[streaming]: https://github.com/vladiliescu/zipcoil/blob/main/tests/code_samples/streaming.py
-[streaming-async]: https://github.com/vladiliescu/zipcoil/blob/main/tests/code_samples/streaming_async.py
+[examples]: https://github.com/vladiliescu/zipcoil/tree/main/examples
+[basic-openai]: https://github.com/vladiliescu/zipcoil/blob/main/examples/comparisons/basic_openai.py
+[basic-zipcoil]: https://github.com/vladiliescu/zipcoil/blob/main/examples/comparisons/basic_zipcoil.py
+[typed-tools]: https://github.com/vladiliescu/zipcoil/blob/main/examples/typed_tools.py
+[tool-results]: https://github.com/vladiliescu/zipcoil/blob/main/examples/tool_results.py
+[tasks-openai]: https://github.com/vladiliescu/zipcoil/blob/main/examples/comparisons/tasks_openai.py
+[tasks-zipcoil]: https://github.com/vladiliescu/zipcoil/blob/main/examples/comparisons/tasks_zipcoil.py
+[streaming-async]: https://github.com/vladiliescu/zipcoil/blob/main/examples/streaming_async.py
+[todo-chatbot]: https://github.com/vladiliescu/zipcoil/tree/main/examples/apps/todo_chatbot
 
 ## Advanced Usage
 

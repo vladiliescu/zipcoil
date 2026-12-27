@@ -1,14 +1,17 @@
 import asyncio
 import json
 import logging
+import sys
 from collections.abc import AsyncIterator, Callable, Coroutine
 from enum import Enum
 from functools import partial
+from io import StringIO
 from typing import Any, Dict, List, Literal, Optional, cast
 
 import httpx
 import pytest
-from code_samples import basic_openai, basic_zipcoil, tasks_openai, tasks_zipcoil
+from examples.apps.todo_chatbot import app as todo_chatbot
+from examples.comparisons import basic_openai, basic_zipcoil, tasks_openai, tasks_zipcoil
 from openai import AsyncOpenAI, OpenAI
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from pydantic import TypeAdapter
@@ -85,10 +88,10 @@ def _transport(
         body = json.loads(request.content)
         requests.append(body)
         turn_index = len(requests) - 1
-        tool_turn = turn_index < len(tool_turns)
+        turn_calls = tool_turns[turn_index] if turn_index < len(tool_turns) else []
         if turn_index > 0 and before_reply is not None:
             before_reply(body)
-        return _response(tool_turns[turn_index] if tool_turn else [], body.get("stream", False), tool_turn)
+        return _response(turn_calls, body.get("stream", False), bool(turn_calls))
 
     return httpx.MockTransport(respond)
 
@@ -137,6 +140,40 @@ def test_task_examples_keep_new_task_ids_out_of_the_conversation(
     assert link.startswith("Draft release notes: /tasks/")
     task_id = link.split("/")[-1]
     assert task_id and task_id not in json.dumps(requests)
+
+
+def test_todo_chatbot_keeps_the_conversation_and_tasks_across_turns(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "stdin", StringIO("Add buy milk.\nMark it done.\nWhat's on my list?\nquit\n"))
+    requests: list[dict[str, Any]] = []
+    turns = [
+        [_tool_call("add", "add_task", '{"title":"Buy milk"}')],
+        [],
+        [_tool_call("complete", "complete_task", '{"task_id":1}')],
+        [],
+        [_tool_call("list", "list_tasks")],
+    ]
+    transport = _transport([], requests, turns=turns)
+    with OpenAI(api_key="test-key", http_client=httpx.Client(transport=transport)) as client:
+        todo_chatbot.run(client)
+
+    assert requests[2]["messages"][-3:] == [
+        {"role": "user", "content": "Add buy milk."},
+        {"role": "assistant", "content": "Done"},
+        {"role": "user", "content": "Mark it done."},
+    ]
+    assert requests[-1]["messages"][-1]["content"] == "1. [x] Buy milk"
+    assert capsys.readouterr().out.count("Assistant: Done") == 3
+
+
+def test_todo_chatbot_rejects_unknown_tasks_and_starts_each_chat_empty() -> None:
+    with OpenAI(api_key="test-key") as client:
+        tools = todo_chatbot.create_agent(client).tool_map
+        tools["add_task"](title="Buy milk")
+        assert tools["complete_task"](task_id=0) == "Task 0 was not found."
+        assert tools["list_tasks"]() == "1. [ ] Buy milk"
+        assert todo_chatbot.create_agent(client).tool_map["list_tasks"]() == "Your to-do list is empty."
 
 
 @pytest.mark.parametrize(

@@ -58,7 +58,7 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 
 [dependency-groups]
 # uv-only groups for local development; not published as pip extras

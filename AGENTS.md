@@ -37,6 +37,17 @@ Before introducing a new feature, ask: Does this remove more complexity from the
 
 If the answer is no, then we should seriously reconsider it.
 
+## Examples
+
+Keep examples in this repository so they can be updated and tested alongside the library.
+
+- Put single-file examples in `examples/`. Teach one feature at a time and use only the standard library and Zipcoil's dependencies.
+- Put side-by-side comparisons in `examples/comparisons/`. Use the same inputs, tools and output handling for both versions. Each script should run on its own, without shared helpers.
+- Put applications in `examples/apps/`, one directory per app. Start with `app.py`, a short README with setup instructions and a sample session or screenshot, and an `.env.example` if needed. Each app should work when copied out of the repository.
+- Give each app its own `pyproject.toml` and `uv.lock`. Depend on the published Zipcoil package and keep app dependencies out of the library. Don't introduce a shared workspace or application framework.
+- Keep the catalogue in `examples/README.md`. Link to it and to relevant examples from the root README using absolute GitHub URLs so the links work on PyPI.
+- Keep tests in `tests/`, including tests that exercise examples. Live API checks should be opt-in.
+
 ## Build
 
 The application is managed using `uv`, the list of packages is included in `pyproject.toml`. The development libraries can be installed with `uv sync --group dev`.

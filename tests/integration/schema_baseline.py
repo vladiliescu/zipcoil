@@ -1,7 +1,7 @@
 """Live checks of the current tool schemas against Azure OpenAI.
 
 Run explicitly (this file is excluded from normal pytest discovery):
-    uv run --no-sync --env-file tests/code_samples/.env pytest -v -s tests/code_samples/schema_baseline.py
+    uv run --no-sync --env-file tests/integration/.env pytest -v -s tests/integration/schema_baseline.py
 
 Each case runs Agent and checks the value and type received by its tool.
 At most two API requests are made per case: a tool call and a final response.
