@@ -1,14 +1,24 @@
 # Zipcoil examples
 
-Set `OPENAI_API_KEY` in your environment and run the scripts from the repository
-root with [uv](https://docs.astral.sh/uv/). They use `gpt-4o` by default. Set
-`OPENAI_MODEL` to use a different model. For Azure, see how to
-[configure the client and deployment name](../README.md#azure-openai).
-
 ## Getting started
 
+Run the scripts and comparisons from the repository root with [uv](https://docs.astral.sh/uv/).
+Copy [`examples/.env.example`](.env.example) to `examples/.env` and fill in `OPENAI_API_KEY`.
+The scripts use `gpt-4o` unless you set `OPENAI_MODEL`.
+
 ```bash
-uv run examples/typed_tools.py
+uv run --env-file examples/.env examples/typed_tools.py
+```
+
+Of course, you don't have to use `--env-file examples/.env` if you've already exported the variables.
+
+For [Azure OpenAI](../README.md#azure-openai), put your Azure key, v1 base URL
+and deployment name in `examples/.env`:
+
+```dotenv
+OPENAI_API_KEY=your-azure-api-key
+OPENAI_BASE_URL=https://your-resource.openai.azure.com/openai/v1/
+OPENAI_MODEL=your-deployment-name
 ```
 
 | Example | What you'll see |
@@ -32,8 +42,4 @@ Each pair runs the same prompt with and without Zipcoil.
 
 The [to-do chatbot](apps/todo_chatbot/) lets you add, list and complete tasks
 from the command line. It keeps the list in memory until you quit.
-
-```bash
-cd examples/apps/todo_chatbot
-uv run app.py
-```
+It uses Azure OpenAI and has its own [`.env.example`](apps/todo_chatbot/.env.example).

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import runpy
 import sys
 from collections.abc import AsyncIterator, Callable, Coroutine
 from enum import Enum
@@ -145,6 +146,7 @@ def test_task_examples_keep_new_task_ids_out_of_the_conversation(
 def test_todo_chatbot_keeps_the_conversation_and_tasks_across_turns(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "todo-deployment")
     monkeypatch.setattr(sys, "stdin", StringIO("Add buy milk.\nMark it done.\nWhat's on my list?\nquit\n"))
     requests: list[dict[str, Any]] = []
     turns = [
@@ -167,13 +169,30 @@ def test_todo_chatbot_keeps_the_conversation_and_tasks_across_turns(
     assert capsys.readouterr().out.count("Assistant: Done") == 3
 
 
-def test_todo_chatbot_rejects_unknown_tasks_and_starts_each_chat_empty() -> None:
+def test_todo_chatbot_rejects_unknown_tasks_and_starts_each_chat_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "todo-deployment")
     with OpenAI(api_key="test-key") as client:
         tools = todo_chatbot.create_agent(client).tool_map
         tools["add_task"](title="Buy milk")
         assert tools["complete_task"](task_id=0) == "Task 0 was not found."
         assert tools["list_tasks"]() == "1. [ ] Buy milk"
         assert todo_chatbot.create_agent(client).tool_map["list_tasks"]() == "Your to-do list is empty."
+
+
+def test_todo_chatbot_uses_azure_v1_without_an_api_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_VERSION", raising=False)
+    monkeypatch.delenv("AZURE_OPENAI_API_VERSION", raising=False)
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://todo.openai.azure.com/openai/v1/")
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "todo-deployment")
+    monkeypatch.setattr(sys, "stdin", StringIO("quit\n"))
+
+    namespace = runpy.run_path(todo_chatbot.__file__, run_name="__main__")
+    client = namespace["client"]
+    assert str(client.base_url) == "https://todo.openai.azure.com/openai/v1/"
+    assert "api-version" not in client.default_query
+    assert todo_chatbot.create_agent(client).model == "todo-deployment"
 
 
 @pytest.mark.parametrize(

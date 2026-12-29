@@ -252,42 +252,46 @@ so blocking I/O in them will block the event loop.
 
 ## Azure OpenAI
 
-Set `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION`,
-and `AZURE_OPENAI_DEPLOYMENT` in your environment. Reusing `add` and `messages`
-from [Quick Start](#quick-start):
+Use the standard `OpenAI` client with [Azure's v1 API](https://learn.microsoft.com/en-us/azure/foundry/openai/api-version-lifecycle).
+Set the full base URL, including `/openai/v1/`. You don't need a dated `api-version`.
+
+```bash
+export AZURE_OPENAI_API_KEY="your-api-key"
+export AZURE_OPENAI_ENDPOINT="https://your-resource.openai.azure.com/openai/v1/"
+export AZURE_OPENAI_DEPLOYMENT="your-deployment-name"
+```
+
+Pass your **deployment name** as `model`. Reusing `add` and `messages` from
+[Quick Start](#quick-start):
 
 ```python
 import os
 
-from openai import AzureOpenAI
+from openai import OpenAI
 from zipcoil import Agent
 
-client = AzureOpenAI(
+with OpenAI(
     api_key=os.environ["AZURE_OPENAI_API_KEY"],
-    azure_endpoint=os.environ["AZURE_OPENAI_ENDPOINT"],
-    api_version=os.environ["AZURE_OPENAI_API_VERSION"],
-)
-agent = Agent(model=os.environ["AZURE_OPENAI_DEPLOYMENT"], client=client, tools=[add])
-result = agent.run(messages)
-print(result.choices[0].message.content)
+    base_url=os.environ["AZURE_OPENAI_ENDPOINT"],
+) as client:
+    agent = Agent(model=os.environ["AZURE_OPENAI_DEPLOYMENT"], client=client, tools=[add])
+    result = agent.run(messages)
+    print(result.choices[0].message.content)
 ```
 
-Pass your **deployment name** as `model`. It can, of course, differ from the underlying model
-name. The SDK client handles authentication, endpoints, and API versions.
-
-For async Azure usage, pass an `AsyncAzureOpenAI` client to `AsyncAgent` with the same configuration.
+For async code, use `AsyncOpenAI` with the same settings and pass it to `AsyncAgent`.
 
 ## Examples
 
 The [examples directory][examples] includes single-file scripts, comparisons with the
-OpenAI SDK and a [command-line chatbot][todo-chatbot] that manages a to-do list.
+OpenAI SDK and a [command-line to-do chatbot][todo-chatbot] that uses Azure OpenAI.
 
-To compare the two weather and calculator examples, set `OPENAI_API_KEY` and run
-these commands from the repository root:
+To compare the weather and calculator examples, copy `examples/.env.example`
+to `examples/.env`, fill in your settings and run these from the repository root:
 
 ```bash
-uv run examples/comparisons/basic_openai.py
-uv run examples/comparisons/basic_zipcoil.py
+uv run --env-file examples/.env examples/comparisons/basic_openai.py
+uv run --env-file examples/.env examples/comparisons/basic_zipcoil.py
 ```
 
 [examples]: https://github.com/vladiliescu/zipcoil/tree/main/examples
@@ -305,7 +309,6 @@ uv run examples/comparisons/basic_zipcoil.py
 ### Strict Mode
 
 `@tool` uses `strict=True` by default, following [OpenAI's recommendation](https://developers.openai.com/api/docs/guides/function-calling#strict-mode).
-OpenAI recommends strict mode but does not require it for Chat Completions tool calls.
 
 Strict mode constrains the model's arguments to the generated schema. For example,
 an `int` parameter must receive a JSON integer. With `strict=False`, OpenAI still
@@ -558,9 +561,8 @@ def get_weather(city: str, unit: str = "celsius") -> str:
 
 ### `Agent` and `AsyncAgent`
 
-The agent is Zipcoil's main abstraction for the tool-calling loop. To create
-one, pass a model name (`model`), an OpenAI or Azure OpenAI client (`client`),
-and an iterable of functions decorated with `@tool` (`tools`).
+Pass a model name or [Azure deployment name](#azure-openai) (`model`), an OpenAI
+client (`client`) and an iterable of functions decorated with `@tool` (`tools`).
 
 Use the same `@tool` decorator for synchronous and asynchronous functions.
 `Agent` accepts only synchronous tools and raises `ValueError` if you pass

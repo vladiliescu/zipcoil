@@ -1,6 +1,7 @@
 """Live checks of the current tool schemas against Azure OpenAI.
 
-Run explicitly (this file is excluded from normal pytest discovery):
+Copy tests/integration/.env.example to tests/integration/.env and fill in your
+Azure key, v1 base URL and deployment name. Run explicitly (not part of normal pytest discovery):
     uv run --no-sync --env-file tests/integration/.env pytest -v -s tests/integration/schema_baseline.py
 
 Each case runs Agent and checks the value and type received by its tool.
@@ -16,7 +17,7 @@ from enum import Enum
 from typing import Any, Literal
 
 import pytest
-from openai import AsyncAzureOpenAI, AzureOpenAI
+from openai import AsyncOpenAI, OpenAI
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 
 from zipcoil import Agent, AsyncAgent, tool
@@ -28,11 +29,10 @@ class Color(Enum):
 
 
 @pytest.fixture(scope="module")
-def client() -> Iterator[AzureOpenAI]:
-    with AzureOpenAI(
+def client() -> Iterator[OpenAI]:
+    with OpenAI(
         api_key=os.environ["AZURE_OPENAI_API_KEY"],
-        azure_endpoint=os.environ["AZURE_OPENAI_API_BASE"],
-        api_version=os.environ["AZURE_OPENAI_API_VERSION"],
+        base_url=os.environ["AZURE_OPENAI_ENDPOINT"],
         timeout=30,
         max_retries=0,
     ) as azure:
@@ -62,7 +62,7 @@ def client() -> Iterator[AzureOpenAI]:
         pytest.param(Literal["red", "blue"], "red", True, id="literal"),
     ],
 )
-def test_tool_argument(client: AzureOpenAI, annotation: Any, expected: Any, strict: bool) -> None:
+def test_tool_argument(client: OpenAI, annotation: Any, expected: Any, strict: bool) -> None:
     received: list[Any] = []
 
     @tool(strict=strict)
@@ -72,7 +72,7 @@ def test_tool_argument(client: AzureOpenAI, annotation: Any, expected: Any, stri
         return json.dumps(value)
 
     print("Schema:", json.dumps(echo.tool_schema["function"]["parameters"]))
-    agent = Agent(model="gpt-4o", client=client, tools=[echo])
+    agent = Agent(model=os.environ["AZURE_OPENAI_DEPLOYMENT"], client=client, tools=[echo])
     agent.run(
         messages=[
             {
@@ -102,14 +102,13 @@ async def test_async_non_strict_tool(stream: bool) -> None:
         received.append(value)
         return json.dumps(value)
 
-    async with AsyncAzureOpenAI(
+    async with AsyncOpenAI(
         api_key=os.environ["AZURE_OPENAI_API_KEY"],
-        azure_endpoint=os.environ["AZURE_OPENAI_API_BASE"],
-        api_version=os.environ["AZURE_OPENAI_API_VERSION"],
+        base_url=os.environ["AZURE_OPENAI_ENDPOINT"],
         timeout=30,
         max_retries=0,
     ) as client:
-        agent = AsyncAgent(model="gpt-4o", client=client, tools=[echo])
+        agent = AsyncAgent(model=os.environ["AZURE_OPENAI_DEPLOYMENT"], client=client, tools=[echo])
         result = await agent.run(
             messages=[
                 {
